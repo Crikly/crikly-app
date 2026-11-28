@@ -1490,3 +1490,27 @@ describe('GuestEnrolmentFlow — programme fee disclosure (T-21)', () => {
     expect(global.fetch).not.toHaveBeenCalled()
   })
 })
+
+// ── programme_ended error (BUG-PAST-PROGRAMME) ────────────────────────────────
+
+describe('GuestEnrolmentFlow — programme_ended error (initialError)', () => {
+  it('says the programme has ended and that nothing was charged, with a link back', () => {
+    render(
+      <GuestEnrolmentFlow
+        coachId={COACH_ID}
+        programmeId={PROGRAMME_ID}
+        paymentType="block_upfront"
+        selectedSessionIds={[]}
+        summary={SUMMARY}
+        initialError="programme_ended"
+      />,
+    )
+    const alert = screen.getAllByRole('alert')[0]
+    expect(within(alert).getByText(/This programme has ended\. You haven.t been charged\./i)).toBeInTheDocument()
+    expect(within(alert).getByRole('link', { name: /Back to programme/i })).toHaveAttribute(
+      'href',
+      `/coaches/${COACH_ID}/programmes/${PROGRAMME_ID}`,
+    )
+    expect(within(alert).queryByText(/check your card/i)).not.toBeInTheDocument()
+  })
+})

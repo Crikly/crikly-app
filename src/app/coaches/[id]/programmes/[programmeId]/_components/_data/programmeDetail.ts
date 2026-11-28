@@ -11,6 +11,7 @@
 
 import { cache } from 'react'
 import { createClient } from '@/lib/supabase/server'
+import { programmeBookability } from '@/lib/programmes/bookability'
 
 // ─── View types (serialisable — passed to client components) ───────────────────
 
@@ -93,6 +94,13 @@ export interface ProgrammeDetailView {
   campDays: CampDay[]
   // State 2 (block_upfront)
   schedule: ScheduleRow[]
+  /**
+   * BUG-PAST-PROGRAMME: false once the programme has ended (last
+   * non-cancelled session over, Europe/London). The page then shows "This
+   * programme has ended" instead of an enrol button and the checkout page
+   * 404s. Display only — the enrolment API enforces the same rule.
+   */
+  enrolmentOpen: boolean
 }
 
 // ─── Row shapes ────────────────────────────────────────────────────────────────
@@ -454,6 +462,10 @@ export const fetchProgrammeDetail = cache(
       sessions,
       campDays,
       schedule,
+      enrolmentOpen: programmeBookability(
+        { sessions: sessionRows, endsAt: programme.ends_at },
+        Date.now(),
+      ).open,
     }
   },
 )

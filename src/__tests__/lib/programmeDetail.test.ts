@@ -687,3 +687,60 @@ describe('fetchProgrammeDetail — BR-10 currency passthrough', () => {
     expect(result!.currency).toBe('USD')
   })
 })
+
+// ─── BUG-PAST-PROGRAMME: enrolmentOpen ─────────────────────────────────────────
+
+describe('fetchProgrammeDetail — enrolmentOpen (BUG-PAST-PROGRAMME)', () => {
+  beforeEach(() => {
+    _callIdx = 0
+    _responses = []
+    jest.clearAllMocks()
+  })
+
+  const row = (date: string, status = 'scheduled') => ({
+    session_date: date,
+    start_time: '09:00:00',
+    end_time: '10:00:00',
+    slots: null,
+    status,
+  })
+
+  it('is true when the programme has not started', async () => {
+    setupFetch({ sessions: [row(FUTURE_DATE)] })
+    const result = await fetchProgrammeDetail('coach-123', 'prog-abc')
+    expect(result!.enrolmentOpen).toBe(true)
+  })
+
+  it('is false when every session is in the past — the page still resolves', async () => {
+    setupFetch({ sessions: [row(PAST_DATE), row('2020-01-08')] })
+    const result = await fetchProgrammeDetail('coach-123', 'prog-abc')
+    expect(result).not.toBeNull()
+    expect(result!.enrolmentOpen).toBe(false)
+    // The read-only schedule is still built for the ended page.
+    expect(result!.schedule).toHaveLength(2)
+  })
+
+  it('is true when the programme has started but not ended (option D)', async () => {
+    setupFetch({ sessions: [row(PAST_DATE), row(FUTURE_DATE)] })
+    const result = await fetchProgrammeDetail('coach-123', 'prog-abc')
+    expect(result!.enrolmentOpen).toBe(true)
+  })
+
+  it('ignores a cancelled future session', async () => {
+    setupFetch({ sessions: [row(PAST_DATE), row(FUTURE_DATE, 'cancelled')] })
+    const result = await fetchProgrammeDetail('coach-123', 'prog-abc')
+    expect(result!.enrolmentOpen).toBe(false)
+  })
+
+  it('is true with no session rows and no ends_at (dates missing → open)', async () => {
+    setupFetch({ sessions: [] })
+    const result = await fetchProgrammeDetail('coach-123', 'prog-abc')
+    expect(result!.enrolmentOpen).toBe(true)
+  })
+
+  it('with no session rows, a past ends_at closes enrolment', async () => {
+    setupFetch({ programme: { ...BASE_PROGRAMME, ends_at: '2020-01-08T00:00:00.000Z' }, sessions: [] })
+    const result = await fetchProgrammeDetail('coach-123', 'prog-abc')
+    expect(result!.enrolmentOpen).toBe(false)
+  })
+})
