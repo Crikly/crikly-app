@@ -168,9 +168,12 @@ function ProgrammeDetailsCard({ programme }: { programme: ProgrammeDetailView })
         ))}
       </div>
 
-      <div className="h-px bg-gray-200 my-4" />
+      {/* BUG-PAST-PROGRAMME: "N spots left" on a programme nobody can join is
+          misleading, so the capacity block is dropped once it has ended (the
+          schedule below carries the "This programme has ended" notice). */}
+      {programme.enrolmentOpen && <div className="h-px bg-gray-200 my-4" />}
 
-      {programme.campMode ? (
+      {!programme.enrolmentOpen ? null : programme.campMode ? (
         /* BUG-23 ruling 3: camp capacity is PER SLOT — a programme-level
            "N of M left" is meaningless (current_spots stays 0). State the
            per-session capacity; the live per-slot truth is on each row. */
@@ -221,16 +224,23 @@ export default async function ProgrammeDetailPage({
           <CoachCard coach={programme.coach} />
           <ProgrammeDetailsCard programme={programme} />
 
-          {programme.paymentType === 'block_upfront' ? (
+          {/* BUG-PAST-PROGRAMME: an ended programme keeps its page (shared
+              links must not 404) but shows the read-only schedule with "This
+              programme has ended" in place of any enrol button — for both
+              payment types. */}
+          {programme.paymentType === 'block_upfront' || !programme.enrolmentOpen ? (
             <ProgrammeSchedule
               coachId={programme.coach.id}
               programmeId={programme.id}
               schedule={programme.schedule}
-              sessionCount={programme.sessionCount}
+              // Ended: count the rows actually listed (a camp day lists one
+              // row per slot, which sessionCount would under-report).
+              sessionCount={programme.enrolmentOpen ? programme.sessionCount : programme.schedule.length}
               blockTotalPence={programme.blockTotalPence}
               spanLabel={programme.spanLabel}
               scheduleLabel={programme.scheduleLabel}
               commissionRate={commissionRate}
+              enrolmentOpen={programme.enrolmentOpen}
             />
           ) : (
             <SessionPicker
