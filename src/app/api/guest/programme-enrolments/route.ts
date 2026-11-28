@@ -23,6 +23,7 @@ import { createAdminClient } from '@/lib/supabase/admin'
 import { getStripe } from '@/lib/stripe/client'
 import { parseSelectionList, type SlotSelection } from '@/lib/booking/slot-selection'
 import { expandSessionBlocks } from '@/lib/availability/campSlots'
+import { programmeBookability } from '@/lib/programmes/bookability'
 import {
   generateBookingReference,
   computeBookingTotals,
@@ -215,7 +216,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
   const { data: programme, error: programmeError } = await supabase
     .from('group_programmes')
     .select(
-      'id, coach_profile_id, payment_type, price_per_session_pence, block_price_pence, block_session_count, max_spots, current_spots, currency, status, deleted_at, camp_mode',
+      'id, coach_profile_id, payment_type, price_per_session_pence, block_price_pence, block_session_count, max_spots, current_spots, currency, status, deleted_at, camp_mode, ends_at',
     )
     .eq('id', input.programmeId)
     .is('deleted_at', null)
@@ -231,6 +232,32 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
   // The client's payment type must match how the coach configured the programme.
   if (programme.payment_type !== input.paymentType) {
     return badRequest('payment_type_mismatch')
+  }
+
+  // BUG-PAST-PROGRAMME: a block enrolment buys the whole programme, so it is
+  // refused once the programme has ended (last non-cancelled session over, in
+  // Europe/London). Runs BEFORE pricing, the enrolment insert and the Stripe
+  // intent — nothing is written and nothing is charged. A programme that has
+  // started but not ended stays open (approved option D). The per-session
+  // path is guarded per selected session below. Camp + block is never a valid
+  // sale (rejected as camp_block_unsupported in pricing), so it skips the read.
+  if (input.paymentType === 'block_upfront' && !programme.camp_mode) {
+    const { data: scheduleRows, error: scheduleError } = await supabase
+      .from('group_programme_sessions')
+      .select('session_date, start_time, end_time, status, slots')
+      .eq('group_programme_id', programme.id)
+
+    if (scheduleError) {
+      console.error('[POST /api/guest/programme-enrolments] programme sessions lookup failed:', scheduleError)
+      return NextResponse.json({ error: 'internal_error' }, { status: 500 })
+    }
+    const bookability = programmeBookability(
+      { sessions: scheduleRows ?? [], endsAt: programme.ends_at },
+      Date.now(),
+    )
+    if (!bookability.open) {
+      return NextResponse.json({ error: 'programme_ended' }, { status: 409 })
+    }
   }
 
   // 4. Re-derive the canonical COACH price server-side (never trust the client).

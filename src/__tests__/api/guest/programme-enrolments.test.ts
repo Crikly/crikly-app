@@ -150,6 +150,7 @@ const PROGRAMME_ROW_BLOCK = {
   currency: 'GBP',
   status: 'active',
   deleted_at: null,
+  ends_at: null,
 }
 
 const PLATFORM_CONFIG_ROW = { default_commission_rate: 0.10 }
@@ -230,6 +231,27 @@ function setupHappyPathPerSession() {
   return { mockFrom, stripeMock, profileChain, enrolmentChain, junctionChain, piInsertChain }
 }
 
+/** List chain awaited directly after .select().eq() — the BUG-PAST-PROGRAMME
+ * schedule read on the block path. */
+function makeScheduleChain(rows: unknown[], error: unknown = null) {
+  const chain: Record<string, MockFn> & { then?: unknown } = {}
+  chain.select = jest.fn(() => chain)
+  chain.eq = jest.fn(() => chain)
+  chain.then = (resolve: (v: unknown) => unknown) => resolve({ data: rows, error })
+  return chain
+}
+
+// A live block programme's schedule (far future) and an ended one (the
+// staging case: Mon 7 Sep to Mon 28 Sep 2026).
+const BLOCK_SCHEDULE_LIVE = [
+  { session_date: '2099-07-05', start_time: '10:00:00', end_time: '11:00:00', status: 'scheduled', slots: null },
+  { session_date: '2099-07-12', start_time: '10:00:00', end_time: '11:00:00', status: 'scheduled', slots: null },
+]
+const BLOCK_SCHEDULE_ENDED = [
+  { session_date: '2026-09-07', start_time: '10:00:00', end_time: '11:00:00', status: 'scheduled', slots: null },
+  { session_date: '2026-09-28', start_time: '10:00:00', end_time: '11:00:00', status: 'scheduled', slots: null },
+]
+
 /**
  * Happy-path for a block_upfront enrolment.
  *
@@ -237,18 +259,25 @@ function setupHappyPathPerSession() {
  *  1. payment_intents  — idempotency
  *  2. coach_profiles
  *  3. group_programmes
- *  4. platform_config
- *  5. user_profiles insert
- *  6. group_programme_enrolments insert
- *  7. payment_intents audit insert
+ *  4. group_programme_sessions — schedule read for the ended-programme guard
+ *  5. platform_config
+ *  6. user_profiles insert
+ *  7. group_programme_enrolments insert
+ *  8. payment_intents audit insert
  */
-function setupHappyPathBlock() {
+function setupHappyPathBlock(
+  overrides: { schedule?: unknown[]; scheduleError?: unknown; programme?: Record<string, unknown> } = {},
+) {
   const stripeMock = makeStripeMock({ clientSecret: 'pi_block_secret', intentId: 'pi_block_001' })
   ;(getStripe as MockFn).mockReturnValue(stripeMock)
 
   const piIdempotentChain = makeChain({ data: null, error: null })
   const coachChain = makeChain({ data: COACH_ROW, error: null })
-  const programmeChain = makeChain({ data: PROGRAMME_ROW_BLOCK, error: null })
+  const programmeChain = makeChain({ data: overrides.programme ?? PROGRAMME_ROW_BLOCK, error: null })
+  const scheduleChain = makeScheduleChain(
+    overrides.schedule ?? BLOCK_SCHEDULE_LIVE,
+    overrides.scheduleError ?? null,
+  )
   const configChain = makeChain({ data: PLATFORM_CONFIG_ROW, error: null })
   const profileChain = makeChain({ data: PROFILE_ROW, error: null })
   const enrolmentChain = makeChain({ data: ENROLMENT_ROW, error: null })
@@ -258,6 +287,7 @@ function setupHappyPathBlock() {
     .mockReturnValueOnce(piIdempotentChain)
     .mockReturnValueOnce(coachChain)
     .mockReturnValueOnce(programmeChain)
+    .mockReturnValueOnce(scheduleChain)
     .mockReturnValueOnce(configChain)
     .mockReturnValueOnce(profileChain)
     .mockReturnValueOnce(enrolmentChain)
@@ -475,8 +505,94 @@ describe('POST /api/guest/programme-enrolments — happy path (block_upfront)', 
     const { mockFrom } = setupHappyPathBlock()
     await callPost(VALID_BODY_BLOCK)
 
-    // block path: 7 from() calls total (no sessions junction = 8th absent)
-    expect((mockFrom as MockFn).mock.calls.length).toBe(7)
+    // block path: 8 from() calls total (schedule read for the ended guard,
+    // and no sessions junction = 9th absent)
+    expect((mockFrom as MockFn).mock.calls.length).toBe(8)
+    const tables = (mockFrom as MockFn).mock.calls.map((c) => c[0] as string)
+    expect(tables).not.toContain('group_programme_enrolment_sessions')
+  })
+})
+
+// ── BUG-PAST-PROGRAMME — block enrolment on an ended programme ────────────────
+
+describe('POST /api/guest/programme-enrolments — programme_ended (block_upfront)', () => {
+  it('returns 409 programme_ended when every session is in the past', async () => {
+    setupHappyPathBlock({ schedule: BLOCK_SCHEDULE_ENDED })
+    const res = await callPost(VALID_BODY_BLOCK)
+    expect(res.status).toBe(409)
+    expect(await res.json()).toEqual({ error: 'programme_ended' })
+  })
+
+  it('writes nothing and never calls Stripe for an ended programme', async () => {
+    const { mockFrom, stripeMock, profileChain, enrolmentChain, piInsertChain } = setupHappyPathBlock({
+      schedule: BLOCK_SCHEDULE_ENDED,
+    })
+    await callPost(VALID_BODY_BLOCK)
+
+    // Stops straight after the schedule read: idempotency, coach, programme,
+    // schedule — no platform_config, no provisional user, no enrolment.
+    const tables = (mockFrom as MockFn).mock.calls.map((c) => c[0] as string)
+    expect(tables).toEqual([
+      'payment_intents',
+      'coach_profiles',
+      'group_programmes',
+      'group_programme_sessions',
+    ])
+    expect(profileChain.insert).not.toHaveBeenCalled()
+    expect(enrolmentChain.insert).not.toHaveBeenCalled()
+    expect(piInsertChain.insert).not.toHaveBeenCalled()
+    expect(stripeMock.paymentIntents.create).not.toHaveBeenCalled()
+  })
+
+  it('still enrols when the programme has STARTED but not ended (option D)', async () => {
+    const { stripeMock, enrolmentChain } = setupHappyPathBlock({
+      schedule: [BLOCK_SCHEDULE_ENDED[0], BLOCK_SCHEDULE_LIVE[1]],
+    })
+    const res = await callPost(VALID_BODY_BLOCK)
+    expect(res.status).toBe(200)
+    // Full block price, unchanged.
+    const insertArg = (enrolmentChain.insert as MockFn).mock.calls[0][0] as Record<string, unknown>
+    expect(insertArg.coach_amount_pence).toBe(22400)
+    expect(stripeMock.paymentIntents.create).toHaveBeenCalledTimes(1)
+  })
+
+  it('ignores a cancelled future session when deciding the programme has ended', async () => {
+    setupHappyPathBlock({
+      schedule: [BLOCK_SCHEDULE_ENDED[0], { ...BLOCK_SCHEDULE_LIVE[1], status: 'cancelled' }],
+    })
+    const res = await callPost(VALID_BODY_BLOCK)
+    expect(res.status).toBe(409)
+    expect(await res.json()).toEqual({ error: 'programme_ended' })
+  })
+
+  it('with no session rows, uses ends_at: past date is refused', async () => {
+    setupHappyPathBlock({
+      schedule: [],
+      programme: { ...PROGRAMME_ROW_BLOCK, ends_at: '2026-09-28T00:00:00.000Z' },
+    })
+    const res = await callPost(VALID_BODY_BLOCK)
+    expect(res.status).toBe(409)
+  })
+
+  it('with no session rows and no ends_at, stays open (dates missing → open)', async () => {
+    setupHappyPathBlock({ schedule: [], programme: { ...PROGRAMME_ROW_BLOCK, ends_at: null } })
+    const res = await callPost(VALID_BODY_BLOCK)
+    expect(res.status).toBe(200)
+  })
+
+  it('returns 500 internal_error and charges nothing when the schedule read fails', async () => {
+    const { stripeMock, enrolmentChain } = setupHappyPathBlock({ scheduleError: { message: 'boom' } })
+    const res = await callPost(VALID_BODY_BLOCK)
+    expect(res.status).toBe(500)
+    expect(enrolmentChain.insert).not.toHaveBeenCalled()
+    expect(stripeMock.paymentIntents.create).not.toHaveBeenCalled()
+  })
+
+  it('the per_session path does not run the block guard (call order unchanged)', async () => {
+    const { mockFrom } = setupHappyPathPerSession()
+    const res = await callPost(VALID_BODY_PER_SESSION)
+    expect(res.status).toBe(200)
+    expect((mockFrom as MockFn).mock.calls.length).toBe(9)
   })
 })
 

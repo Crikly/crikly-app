@@ -385,6 +385,91 @@ describe('POST /api/parent/programme-enrolments — rollback', () => {
   })
 })
 
+// ─── BUG-PAST-PROGRAMME: block enrolment on an ended programme ───────────────
+
+describe('POST /api/parent/programme-enrolments — programme_ended (block_upfront)', () => {
+  const BLOCK_PROGRAMME = {
+    ...PROGRAMME_ROW,
+    payment_type: 'block_upfront',
+    price_per_session_pence: null,
+    block_price_pence: 16000,
+    block_session_count: 4,
+    ends_at: null,
+  }
+  const BLOCK_BODY = { ...VALID_BODY, paymentType: 'block_upfront', selectedSessionIds: [] }
+  const row = (date: string, status = 'scheduled') => ({
+    session_date: date,
+    start_time: '10:00:00',
+    end_time: '11:00:00',
+    status,
+    slots: null,
+  })
+
+  /** Happy-path wiring with a block programme and the given schedule rows. */
+  function wireBlock(schedule: unknown[]): Wiring & { tablesRead: () => string[] } {
+    const wiring = wireHappyPath()
+    const tables: Record<string, unknown> = {
+      user_profiles: wiring.userProfilesChain,
+      coach_profiles: makeChain({ data: COACH_ROW }),
+      group_programmes: makeChain({ data: BLOCK_PROGRAMME }),
+      group_programme_sessions: makeListChain({ data: schedule }),
+      platform_config: makeChain({ data: PLATFORM_CONFIG_ROW }),
+      group_programme_enrolments: wiring.enrolmentChain,
+      group_programme_enrolment_sessions: wiring.enrolmentSessionsChain,
+      payment_intents: wiring.piChain,
+    }
+    const adminFrom = jest.fn((table: string) => {
+      const chain = tables[table]
+      if (!chain) throw new Error(`unexpected table ${table}`)
+      return chain
+    })
+    ;(createAdminClient as MockFn).mockReturnValue({ from: adminFrom, rpc: jest.fn() })
+    return {
+      ...wiring,
+      adminFrom,
+      tablesRead: () => adminFrom.mock.calls.map((c) => c[0] as string),
+    }
+  }
+
+  it('409 programme_ended when every session is in the past — nothing written, no Stripe call', async () => {
+    const { enrolmentChain, piChain, stripeMock, tablesRead } = wireBlock([
+      row('2026-09-07'),
+      row('2026-09-28'),
+    ])
+    const res = await callPost(BLOCK_BODY)
+
+    expect(res.status).toBe(409)
+    expect(await res.json()).toEqual({ error: 'programme_ended' })
+    expect(enrolmentChain.insert).not.toHaveBeenCalled()
+    expect(piChain.insert).not.toHaveBeenCalled()
+    expect(stripeMock.paymentIntents.create).not.toHaveBeenCalled()
+    // Refused before pricing — platform_config is never read.
+    expect(tablesRead()).not.toContain('platform_config')
+  })
+
+  it('a live block programme still enrols at the full block price', async () => {
+    const { enrolmentChain, stripeMock } = wireBlock([row('2099-07-06'), row('2099-07-13')])
+    const res = await callPost(BLOCK_BODY)
+
+    expect(res.status).toBe(200)
+    expect(enrolmentChain.insert).toHaveBeenCalledWith(
+      expect.objectContaining({ coach_amount_pence: 16000, parent_total_pence: 17600, payment_model: 'block' }),
+    )
+    expect(stripeMock.paymentIntents.create).toHaveBeenCalledWith(
+      expect.objectContaining({ amount: 17600 }),
+      expect.anything(),
+    )
+  })
+
+  it('a block programme that has STARTED but not ended still enrols (option D)', async () => {
+    const { stripeMock } = wireBlock([row('2026-09-07'), row('2099-07-13')])
+    const res = await callPost(BLOCK_BODY)
+
+    expect(res.status).toBe(200)
+    expect(stripeMock.paymentIntents.create).toHaveBeenCalledTimes(1)
+  })
+})
+
 // ─── PROGRAMME-CHILD-PICKER: child linking ───────────────────────────────────
 
 describe('POST /api/parent/programme-enrolments — child linking', () => {

@@ -805,6 +805,7 @@ On a retry carrying the same `idempotencyToken`, the existing enrolment + Paymen
 404 programme_unavailable     programme not found, not active, or not owned by the coach
 409 invalid_sessions          a selected pair is missing/not scheduled/past/not in this programme/slot out of range
 409 spots_taken               regular programme already full at create (soft check; camps use slot_full)
+409 programme_ended          block_upfront only: the programme's last non-cancelled session has ended (Europe/London); refused before pricing — nothing written, no Stripe intent. A started-but-not-ended programme stays open. Rule: src/lib/programmes/bookability.ts
 409 slot_full                 camp only — a selected (session, slot) has no spots left (atomic, pre-charge; body lists the full pairs)
 502 payment_init_failed       Stripe PaymentIntent could not be created
 500 internal_error            DB failure (rolls back: enrolment soft-failed, provisional user soft-deleted)
