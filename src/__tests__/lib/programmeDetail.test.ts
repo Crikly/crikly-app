@@ -744,3 +744,82 @@ describe('fetchProgrammeDetail — enrolmentOpen (BUG-PAST-PROGRAMME)', () => {
     expect(result!.enrolmentOpen).toBe(false)
   })
 })
+
+// ─── BUG-PAST-PROGRAMME 1c: a session closes at its END time (Europe/London) ───
+
+describe('fetchProgrammeDetail — session closes at its end time', () => {
+  beforeEach(() => {
+    _callIdx = 0
+    _responses = []
+    jest.clearAllMocks()
+  })
+  afterEach(() => {
+    jest.restoreAllMocks()
+  })
+
+  // Mon 16 Nov 2026 (GMT): a morning and an evening session on the same day.
+  const TODAY_SESSIONS = [
+    { session_date: '2026-11-16', start_time: '10:00:00', end_time: '11:00:00', slots: null, status: 'scheduled' },
+    { session_date: '2026-11-16', start_time: '18:00:00', end_time: '19:00:00', slots: null, status: 'scheduled' },
+  ]
+
+  async function sessionsAt(nowMs: number, sessions: unknown[] = TODAY_SESSIONS) {
+    jest.spyOn(Date, 'now').mockReturnValue(nowMs)
+    setupFetch({ sessions })
+    const result = await fetchProgrammeDetail('coach-123', 'prog-abc')
+    return result!
+  }
+
+  it('one minute before the end the session is selectable', async () => {
+    const view = await sessionsAt(Date.UTC(2026, 10, 16, 10, 59))
+    expect(view.sessions[0].selectable).toBe(true)
+  })
+
+  it('exactly at the end it is Closed', async () => {
+    const view = await sessionsAt(Date.UTC(2026, 10, 16, 11, 0))
+    expect(view.sessions[0].selectable).toBe(false)
+    expect(view.sessions[0].closedLabel).toBe('Closed')
+  })
+
+  it('a session in progress is selectable', async () => {
+    const view = await sessionsAt(Date.UTC(2026, 10, 16, 10, 30))
+    expect(view.sessions[0].selectable).toBe(true)
+  })
+
+  it('this morning is Closed while this evening is still selectable', async () => {
+    const view = await sessionsAt(Date.UTC(2026, 10, 16, 15, 0))
+    expect(view.sessions[0].closedLabel).toBe('Closed')
+    expect(view.sessions[1].selectable).toBe(true)
+    // The programme itself is still open — its last session has not ended.
+    expect(view.enrolmentOpen).toBe(true)
+  })
+
+  it('BST boundary: a 10:00–11:00 London session closes at 10:00Z', async () => {
+    const bst = [{ ...TODAY_SESSIONS[0], session_date: '2026-08-27' }]
+    expect((await sessionsAt(Date.UTC(2026, 7, 27, 9, 59), bst)).sessions[0].selectable).toBe(true)
+    expect((await sessionsAt(Date.UTC(2026, 7, 27, 10, 0), bst)).sessions[0].selectable).toBe(false)
+  })
+
+  it('camp day: the morning slot closes at its own end, the afternoon stays open', async () => {
+    jest.spyOn(Date, 'now').mockReturnValue(Date.UTC(2026, 10, 16, 12, 30))
+    setupFetch({
+      programme: { ...BASE_PROGRAMME, camp_mode: true },
+      sessions: [
+        {
+          session_date: '2026-11-16',
+          start_time: '09:00:00',
+          end_time: '12:00:00',
+          slots: [
+            { startTime: '09:00', endTime: '12:00' },
+            { startTime: '13:00', endTime: '17:00' },
+          ],
+          status: 'scheduled',
+        },
+      ],
+    })
+    // Camp programmes make one extra call (camp_slot_occupancy rpc).
+    const result = await fetchProgrammeDetail('coach-123', 'prog-abc')
+    expect(result!.sessions[0].selectable).toBe(false)
+    expect(result!.sessions[1].selectable).toBe(true)
+  })
+})

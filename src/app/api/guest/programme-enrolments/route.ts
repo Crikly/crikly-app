@@ -23,7 +23,7 @@ import { createAdminClient } from '@/lib/supabase/admin'
 import { getStripe } from '@/lib/stripe/client'
 import { parseSelectionList, type SlotSelection } from '@/lib/booking/slot-selection'
 import { expandSessionBlocks } from '@/lib/availability/campSlots'
-import { programmeBookability } from '@/lib/programmes/bookability'
+import { isSessionBlockOver, programmeBookability } from '@/lib/programmes/bookability'
 import {
   generateBookingReference,
   computeBookingTotals,
@@ -142,12 +142,6 @@ function parseBody(raw: unknown): EnrolmentInput | null {
       postcode: typeof g.postcode === 'string' ? g.postcode.trim() : '',
     },
   }
-}
-
-/** Today's local date as 'YYYY-MM-DD' for past-session filtering (server runs UTC). */
-function todayISO(): string {
-  const d = new Date()
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
 }
 
 export async function POST(request: NextRequest): Promise<NextResponse> {
@@ -290,11 +284,12 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       return NextResponse.json({ error: 'internal_error' }, { status: 500 })
     }
 
-    const today = todayISO()
+    // BUG-PAST-PROGRAMME 1c: a session is bookable until its END time in
+    // Europe/London (checked per selected block in the loop below) — not for
+    // the whole calendar day, and not on the server's UTC date.
+    const nowMs = Date.now()
     const usableById = new Map(
-      (sessionRows ?? [])
-        .filter((s) => s.status === 'scheduled' && s.session_date >= today)
-        .map((s) => [s.id, s]),
+      (sessionRows ?? []).filter((s) => s.status === 'scheduled').map((s) => [s.id, s]),
     )
 
     // Every requested PAIR must resolve to a usable session and a real block —
@@ -307,10 +302,23 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       if (!session) {
         return NextResponse.json({ error: 'invalid_sessions' }, { status: 409 })
       }
-      const blockCount = programme.camp_mode
-        ? Math.max(1, expandSessionBlocks(session).length)
-        : 1
+      const blocks = programme.camp_mode ? expandSessionBlocks(session) : []
+      const blockCount = programme.camp_mode ? Math.max(1, blocks.length) : 1
       if (sel.slotIndex >= blockCount) {
+        return NextResponse.json({ error: 'invalid_sessions' }, { status: 409 })
+      }
+      // The selected block's own times (a camp afternoon outlives its
+      // morning); non-camp sessions are the row's single interval.
+      const block = blocks[sel.slotIndex]
+      const over = isSessionBlockOver(
+        {
+          date: session.session_date,
+          startTime: block?.startTime ?? session.start_time,
+          endTime: block?.endTime ?? session.end_time,
+        },
+        nowMs,
+      )
+      if (over) {
         return NextResponse.json({ error: 'invalid_sessions' }, { status: 409 })
       }
     }

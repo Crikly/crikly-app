@@ -1,4 +1,5 @@
 import {
+  isSessionBlockOver,
   programmeBookability,
   programmeEndMs,
   sessionEndMs,
@@ -162,5 +163,78 @@ describe('programmeBookability — no usable session rows', () => {
     const now = Date.UTC(2099, 0, 1)
     expect(programmeBookability({ sessions: [], endsAt: 'garbage' }, now).open).toBe(true)
     expect(programmeBookability({ sessions: [session('garbage')], endsAt: null }, now).open).toBe(true)
+  })
+})
+
+// ─── Step 1c: per-session cutoff by END time ───────────────────────────────────
+
+describe('isSessionBlockOver', () => {
+  // Mon 16 Nov 2026 is GMT: 10:00–11:00 London = 10:00Z–11:00Z.
+  const GMT = { date: '2026-11-16', startTime: '10:00:00', endTime: '11:00:00' }
+  // Thu 27 Aug 2026 is BST: 10:00–11:00 London = 09:00Z–10:00Z.
+  const BST = { date: '2026-08-27', startTime: '10:00:00', endTime: '11:00:00' }
+
+  it('is bookable one minute before the end', () => {
+    expect(isSessionBlockOver(GMT, Date.UTC(2026, 10, 16, 10, 59))).toBe(false)
+  })
+
+  it('is over exactly at the end', () => {
+    expect(isSessionBlockOver(GMT, Date.UTC(2026, 10, 16, 11, 0))).toBe(true)
+  })
+
+  it('is bookable while the session is in progress', () => {
+    expect(isSessionBlockOver(GMT, Date.UTC(2026, 10, 16, 10, 30))).toBe(false)
+  })
+
+  it('is bookable earlier the same day, before it starts', () => {
+    expect(isSessionBlockOver(GMT, Date.UTC(2026, 10, 16, 7, 0))).toBe(false)
+  })
+
+  it('is over later the same day (the old date rule kept it on sale until midnight)', () => {
+    expect(isSessionBlockOver(GMT, Date.UTC(2026, 10, 16, 15, 0))).toBe(true)
+  })
+
+  it('BST boundary: the end is 10:00Z, not 11:00Z', () => {
+    expect(isSessionBlockOver(BST, Date.UTC(2026, 7, 27, 9, 59))).toBe(false)
+    expect(isSessionBlockOver(BST, Date.UTC(2026, 7, 27, 10, 0))).toBe(true)
+  })
+
+  it('BST boundary: just after London midnight, yesterday is over though UTC still says yesterday', () => {
+    // 23:30Z on 26 Aug is 00:30 BST on 27 Aug. A 26 Aug session is over.
+    const yesterday = { date: '2026-08-26', startTime: '18:00', endTime: '19:00' }
+    expect(isSessionBlockOver(yesterday, Date.UTC(2026, 7, 26, 23, 30))).toBe(true)
+  })
+
+  it('already-past dates stay over; future dates stay bookable (unchanged)', () => {
+    const now = Date.UTC(2026, 10, 16, 12, 0)
+    expect(isSessionBlockOver({ date: '2020-01-01', startTime: '10:00', endTime: '11:00' }, now)).toBe(true)
+    expect(isSessionBlockOver({ date: '2099-07-05', startTime: '10:00', endTime: '11:00' }, now)).toBe(false)
+  })
+
+  it('accepts HH:MM and HH:MM:SS alike', () => {
+    const now = Date.UTC(2026, 10, 16, 11, 0)
+    expect(isSessionBlockOver({ date: '2026-11-16', startTime: '10:00', endTime: '11:00' }, now)).toBe(true)
+  })
+
+  describe('unreadable times fall back to the London calendar date', () => {
+    const noTimes = { date: '2026-11-16', startTime: null, endTime: undefined }
+
+    it('bookable all of that London day', () => {
+      expect(isSessionBlockOver(noTimes, Date.UTC(2026, 10, 16, 23, 59))).toBe(false)
+    })
+
+    it('over once that London day has passed', () => {
+      expect(isSessionBlockOver(noTimes, Date.UTC(2026, 10, 17, 0, 0))).toBe(true)
+    })
+
+    it('an overnight / inverted block uses the date rule, not an end before its start', () => {
+      const overnight = { date: '2026-11-16', startTime: '22:00', endTime: '00:30' }
+      expect(isSessionBlockOver(overnight, Date.UTC(2026, 10, 16, 12, 0))).toBe(false)
+      expect(isSessionBlockOver(overnight, Date.UTC(2026, 10, 17, 0, 0))).toBe(true)
+    })
+
+    it('an unreadable date is never treated as over', () => {
+      expect(isSessionBlockOver({ date: 'garbage', startTime: '10:00', endTime: '11:00' }, Date.UTC(2099, 0, 1))).toBe(false)
+    })
   })
 })

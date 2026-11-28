@@ -470,6 +470,76 @@ describe('POST /api/parent/programme-enrolments — programme_ended (block_upfro
   })
 })
 
+// ─── BUG-PAST-PROGRAMME 1c: per-session cutoff by END time ───────────────────
+
+describe('POST /api/parent/programme-enrolments — per-session end-time cutoff', () => {
+  afterEach(() => {
+    jest.restoreAllMocks()
+  })
+
+  // Mon 16 Nov 2026 (GMT), 10:00–11:00 London.
+  const TODAY = { id: SESSION_A, session_date: '2026-11-16', status: 'scheduled', start_time: '10:00:00', end_time: '11:00:00', slots: null }
+  const BODY = { ...VALID_BODY, selectedSessionIds: [SESSION_A] }
+
+  function wireAt(sessionRow: unknown, nowMs: number): Wiring {
+    jest.spyOn(Date, 'now').mockReturnValue(nowMs)
+    const wiring = wireHappyPath()
+    const tables: Record<string, unknown> = {
+      user_profiles: wiring.userProfilesChain,
+      coach_profiles: makeChain({ data: COACH_ROW }),
+      group_programmes: makeChain({ data: PROGRAMME_ROW }),
+      group_programme_sessions: makeListChain({ data: [sessionRow] }),
+      platform_config: makeChain({ data: PLATFORM_CONFIG_ROW }),
+      group_programme_enrolments: wiring.enrolmentChain,
+      group_programme_enrolment_sessions: wiring.enrolmentSessionsChain,
+      payment_intents: wiring.piChain,
+    }
+    const adminFrom = jest.fn((table: string) => {
+      const chain = tables[table]
+      if (!chain) throw new Error(`unexpected table ${table}`)
+      return chain
+    })
+    ;(createAdminClient as MockFn).mockReturnValue({ from: adminFrom, rpc: jest.fn() })
+    return { ...wiring, adminFrom }
+  }
+
+  it('one minute before the end: bookable at the unchanged price', async () => {
+    const { enrolmentChain } = wireAt(TODAY, Date.UTC(2026, 10, 16, 10, 59))
+    const res = await callPost(BODY)
+    expect(res.status).toBe(200)
+    expect(enrolmentChain.insert).toHaveBeenCalledWith(
+      expect.objectContaining({ coach_amount_pence: 2500, parent_total_pence: 2750 }),
+    )
+  })
+
+  it('exactly at the end: 409 invalid_sessions — nothing written, no Stripe call', async () => {
+    const { enrolmentChain, stripeMock } = wireAt(TODAY, Date.UTC(2026, 10, 16, 11, 0))
+    const res = await callPost(BODY)
+    expect(res.status).toBe(409)
+    expect(await res.json()).toEqual({ error: 'invalid_sessions' })
+    expect(enrolmentChain.insert).not.toHaveBeenCalled()
+    expect(stripeMock.paymentIntents.create).not.toHaveBeenCalled()
+  })
+
+  it('a session in progress is bookable', async () => {
+    wireAt(TODAY, Date.UTC(2026, 10, 16, 10, 30))
+    expect((await callPost(BODY)).status).toBe(200)
+  })
+
+  it('BST boundary: a 10:00–11:00 London session ends at 10:00Z', async () => {
+    const bst = { ...TODAY, session_date: '2026-08-27' }
+    wireAt(bst, Date.UTC(2026, 7, 27, 9, 59))
+    expect((await callPost(BODY)).status).toBe(200)
+    wireAt(bst, Date.UTC(2026, 7, 27, 10, 0))
+    expect((await callPost(BODY)).status).toBe(409)
+  })
+
+  it('already-past dates are still refused (unchanged)', async () => {
+    wireAt({ ...TODAY, session_date: '2026-11-09' }, Date.UTC(2026, 10, 16, 7, 0))
+    expect((await callPost(BODY)).status).toBe(409)
+  })
+})
+
 // ─── PROGRAMME-CHILD-PICKER: child linking ───────────────────────────────────
 
 describe('POST /api/parent/programme-enrolments — child linking', () => {

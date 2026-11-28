@@ -11,7 +11,7 @@
 
 import { cache } from 'react'
 import { createClient } from '@/lib/supabase/server'
-import { programmeBookability } from '@/lib/programmes/bookability'
+import { isSessionBlockOver, programmeBookability } from '@/lib/programmes/bookability'
 
 // ─── View types (serialisable — passed to client components) ───────────────────
 
@@ -42,7 +42,8 @@ export interface SessionView {
   timeShort: string // "9–10am"
   slotName: string | null // camp only — derived time-of-day label
   pricePence: number
-  /** Selectable when scheduled, not in the past, and (camps) not full. */
+  /** Selectable when scheduled, not yet ended (Europe/London end time), and
+   * (camps) not full. */
   selectable: boolean
   /** Disabled-pill copy when not selectable ("Closed" / "Full"). */
   closedLabel: string | null
@@ -149,14 +150,6 @@ const MON_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep'
 /** Parse a 'YYYY-MM-DD' date at local noon to avoid timezone date-rollover. */
 function parseDate(iso: string): Date {
   return new Date(`${iso.slice(0, 10)}T12:00:00`)
-}
-
-function todayISO(): string {
-  const d = new Date()
-  const y = d.getFullYear()
-  const mo = String(d.getMonth() + 1).padStart(2, '0')
-  const dd = String(d.getDate()).padStart(2, '0')
-  return `${y}-${mo}-${dd}`
 }
 
 /** "09:00:00" → { h: 9, m: 0 }. Number() yields NaN (not null) on bad input,
@@ -309,7 +302,8 @@ export const fetchProgrammeDetail = cache(
       .order('start_time', { ascending: true })
     const sessionRows = (sessionData ?? []) as SessionRow[]
 
-    const today = todayISO()
+    // BUG-PAST-PROGRAMME 1c: one clock for the whole page.
+    const nowMs = Date.now()
     const pricePence = programme.price_per_session_pence
 
     // BUG-23 ruling 3: camp capacity is PER SLOT. Occupancy (succeeded +
@@ -339,7 +333,12 @@ export const fetchProgrammeDetail = cache(
           : [{ start: row.start_time, end: row.end_time }]
 
       blocks.forEach((block, slotIndex) => {
-        const past = row.session_date < today
+        // A block is "past" once its END time has passed in Europe/London —
+        // the same rule the enrolment API enforces (isSessionBlockOver).
+        const past = isSessionBlockOver(
+          { date: row.session_date, startTime: block.start, endTime: block.end },
+          nowMs,
+        )
         const cancelled = row.status === 'cancelled' || row.status === 'completed'
         const spotsLeft = programme.camp_mode
           ? Math.max(0, programme.max_spots - (slotTaken.get(`${row.id}.${slotIndex}`) ?? 0))
@@ -462,10 +461,7 @@ export const fetchProgrammeDetail = cache(
       sessions,
       campDays,
       schedule,
-      enrolmentOpen: programmeBookability(
-        { sessions: sessionRows, endsAt: programme.ends_at },
-        Date.now(),
-      ).open,
+      enrolmentOpen: programmeBookability({ sessions: sessionRows, endsAt: programme.ends_at }, nowMs).open,
     }
   },
 )

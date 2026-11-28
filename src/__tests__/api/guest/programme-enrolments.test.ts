@@ -1347,3 +1347,129 @@ describe('POST /api/guest/programme-enrolments — camp slot granularity (BUG-23
     expect(data.error).toBe('camp_block_unsupported')
   })
 })
+
+// ── BUG-PAST-PROGRAMME 1c — per-session cutoff by END time (Europe/London) ────
+
+describe('POST /api/guest/programme-enrolments — per-session end-time cutoff', () => {
+  afterEach(() => {
+    jest.restoreAllMocks()
+  })
+
+  /** Full per_session wiring with ONE given session row and a pinned clock. */
+  function setupPerSessionAt(sessionRow: Record<string, unknown>, nowMs: number, camp = false) {
+    jest.spyOn(Date, 'now').mockReturnValue(nowMs)
+    const stripeMock = makeStripeMock()
+    ;(getStripe as MockFn).mockReturnValue(stripeMock)
+
+    const sessionsChain: Record<string, MockFn> = {}
+    sessionsChain.select = jest.fn(() => sessionsChain)
+    sessionsChain.eq = jest.fn(() => sessionsChain)
+    sessionsChain.in = jest.fn().mockResolvedValue({ data: [sessionRow], error: null })
+    const enrolmentChain = makeChain({ data: ENROLMENT_ROW, error: null })
+    const junctionChain: Record<string, MockFn> = {
+      insert: jest.fn().mockResolvedValue({ data: null, error: null }),
+    }
+
+    const mockFrom = jest.fn()
+      .mockReturnValueOnce(makeChain({ data: null, error: null }))
+      .mockReturnValueOnce(makeChain({ data: COACH_ROW, error: null }))
+      .mockReturnValueOnce(
+        makeChain({ data: { ...PROGRAMME_ROW_PER_SESSION, camp_mode: camp, max_spots: 10, current_spots: 0 }, error: null }),
+      )
+      .mockReturnValueOnce(sessionsChain)
+      .mockReturnValueOnce(makeChain({ data: PLATFORM_CONFIG_ROW, error: null }))
+      .mockReturnValueOnce(makeChain({ data: PROFILE_ROW, error: null }))
+      .mockReturnValueOnce(enrolmentChain)
+      .mockReturnValueOnce(junctionChain)
+      .mockReturnValueOnce(makeChain({ data: null, error: null }))
+    const mockRpc = jest.fn().mockResolvedValue({ data: { ok: true }, error: null })
+    ;(createAdminClient as MockFn).mockReturnValue({ from: mockFrom, rpc: mockRpc })
+    return { stripeMock, enrolmentChain }
+  }
+
+  // Mon 16 Nov 2026 (GMT), 10:00–11:00 London.
+  const TODAY_SESSION = {
+    id: SESSION_ID_1,
+    session_date: '2026-11-16',
+    status: 'scheduled',
+    start_time: '10:00:00',
+    end_time: '11:00:00',
+    slots: null,
+  }
+
+  it('one minute before the end: bookable (200), price unchanged', async () => {
+    const { enrolmentChain, stripeMock } = setupPerSessionAt(TODAY_SESSION, Date.UTC(2026, 10, 16, 10, 59))
+    const res = await callPost(VALID_BODY_PER_SESSION)
+    expect(res.status).toBe(200)
+    const insertArg = (enrolmentChain.insert as MockFn).mock.calls[0][0] as Record<string, unknown>
+    expect(insertArg.coach_amount_pence).toBe(2800)
+    expect(insertArg.parent_total_pence).toBe(3080)
+    expect(stripeMock.paymentIntents.create).toHaveBeenCalledTimes(1)
+  })
+
+  it('exactly at the end: 409 invalid_sessions, nothing written, no Stripe call', async () => {
+    const { enrolmentChain, stripeMock } = setupPerSessionAt(TODAY_SESSION, Date.UTC(2026, 10, 16, 11, 0))
+    const res = await callPost(VALID_BODY_PER_SESSION)
+    expect(res.status).toBe(409)
+    expect(await res.json()).toEqual({ error: 'invalid_sessions' })
+    expect(enrolmentChain.insert).not.toHaveBeenCalled()
+    expect(stripeMock.paymentIntents.create).not.toHaveBeenCalled()
+  })
+
+  it('a session in progress is bookable', async () => {
+    setupPerSessionAt(TODAY_SESSION, Date.UTC(2026, 10, 16, 10, 30))
+    const res = await callPost(VALID_BODY_PER_SESSION)
+    expect(res.status).toBe(200)
+  })
+
+  it('a session later today is bookable', async () => {
+    setupPerSessionAt(TODAY_SESSION, Date.UTC(2026, 10, 16, 7, 0))
+    const res = await callPost(VALID_BODY_PER_SESSION)
+    expect(res.status).toBe(200)
+  })
+
+  it('a session that ended earlier today is refused (was buyable all day before)', async () => {
+    setupPerSessionAt(TODAY_SESSION, Date.UTC(2026, 10, 16, 15, 0))
+    const res = await callPost(VALID_BODY_PER_SESSION)
+    expect(res.status).toBe(409)
+    expect(await res.json()).toEqual({ error: 'invalid_sessions' })
+  })
+
+  it('BST boundary: a 10:00–11:00 London session ends at 10:00Z', async () => {
+    const bst = { ...TODAY_SESSION, session_date: '2026-08-27' }
+    setupPerSessionAt(bst, Date.UTC(2026, 7, 27, 9, 59))
+    expect((await callPost(VALID_BODY_PER_SESSION)).status).toBe(200)
+
+    setupPerSessionAt(bst, Date.UTC(2026, 7, 27, 10, 0))
+    expect((await callPost(VALID_BODY_PER_SESSION)).status).toBe(409)
+  })
+
+  it('already-past dates are still refused; future dates still bookable (unchanged)', async () => {
+    setupPerSessionAt({ ...TODAY_SESSION, session_date: '2026-11-09' }, Date.UTC(2026, 10, 16, 7, 0))
+    expect((await callPost(VALID_BODY_PER_SESSION)).status).toBe(409)
+
+    setupPerSessionAt({ ...TODAY_SESSION, session_date: '2026-11-23' }, Date.UTC(2026, 10, 16, 15, 0))
+    expect((await callPost(VALID_BODY_PER_SESSION)).status).toBe(200)
+  })
+
+  it('camp: the morning slot is refused after it ends while the afternoon slot is still bookable', async () => {
+    const campDay = {
+      ...TODAY_SESSION,
+      start_time: '09:00:00',
+      end_time: '12:00:00',
+      slots: [
+        { startTime: '09:00', endTime: '12:00' },
+        { startTime: '13:00', endTime: '17:00' },
+      ],
+    }
+    const at = Date.UTC(2026, 10, 16, 12, 30) // morning over, afternoon not started
+
+    setupPerSessionAt(campDay, at, true)
+    const morning = await callPost({ ...VALID_BODY_PER_SESSION, selectedSessionIds: [SESSION_ID_1] })
+    expect(morning.status).toBe(409)
+
+    setupPerSessionAt(campDay, at, true)
+    const afternoon = await callPost({ ...VALID_BODY_PER_SESSION, selectedSessionIds: [`${SESSION_ID_1}.1`] })
+    expect(afternoon.status).toBe(200)
+  })
+})

@@ -803,7 +803,7 @@ On a retry carrying the same `idempotencyToken`, the existing enrolment + Paymen
 400 camp_block_unsupported    block_upfront requested for a camp-mode programme (BUG-23 ruling)
 404 coach_unavailable         coach not found, not live, paused, or suspended
 404 programme_unavailable     programme not found, not active, or not owned by the coach
-409 invalid_sessions          a selected pair is missing/not scheduled/past/not in this programme/slot out of range
+409 invalid_sessions          a selected pair is missing/not scheduled/over/not in this programme/slot out of range. "Over" = the selected block's END time has passed in Europe/London (a session in progress or later today is still bookable; a camp afternoon outlives its morning). Rule: isSessionBlockOver in src/lib/programmes/bookability.ts
 409 spots_taken               regular programme already full at create (soft check; camps use slot_full)
 409 programme_ended          block_upfront only: the programme's last non-cancelled session has ended (Europe/London); refused before pricing — nothing written, no Stripe intent. A started-but-not-ended programme stays open. Rule: src/lib/programmes/bookability.ts
 409 slot_full                 camp only — a selected (session, slot) has no spots left (atomic, pre-charge; body lists the full pairs)

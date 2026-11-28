@@ -52,6 +52,7 @@ export interface ProgrammeBookability {
 }
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}/
+const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/
 
 /**
  * The instant a session finishes — the end of its LAST time block (a camp day
@@ -105,4 +106,40 @@ export function programmeBookability(input: BookabilityInput, nowMs: number): Pr
   const endMs = programmeEndMs(input)
   if (endMs !== null && nowMs >= endMs) return { open: false, reason: 'ended' }
   return { open: true, reason: null }
+}
+
+// ─── Per-session cutoff (step 1c) ─────────────────────────────────────────────
+
+/** One bookable time block of a session: its date and wall-clock times. */
+export interface SessionBlockTimes {
+  /** 'YYYY-MM-DD' (group_programme_sessions.session_date). */
+  date: string
+  /** 'HH:MM' or 'HH:MM:SS'. */
+  startTime: string | null | undefined
+  /** 'HH:MM' or 'HH:MM:SS'. */
+  endTime: string | null | undefined
+}
+
+/**
+ * Whether a single session block can no longer be bought at `nowMs`.
+ *
+ * A session stays bookable until its END time in Europe/London — a session in
+ * progress, or later today, is still on sale; one that finished this morning
+ * is not. (The previous rule compared calendar dates in the server's time
+ * zone, so a finished session stayed buyable for the rest of the day.)
+ *
+ * When the times cannot be read (missing, malformed, or not ending after they
+ * start) it falls back to the calendar date in London: over only once that
+ * day has passed — the old date-level rule, on the right clock.
+ */
+export function isSessionBlockOver(block: SessionBlockTimes, nowMs: number): boolean {
+  if (!DATE_RE.test(block.date)) return false
+  const date = block.date.slice(0, 10)
+  const start = block.startTime ? block.startTime.slice(0, 5) : null
+  const end = block.endTime ? block.endTime.slice(0, 5) : null
+  if (start && end && TIME_RE.test(start) && TIME_RE.test(end) && end > start) {
+    const endMs = londonSessionToMs(date, end)
+    if (Number.isFinite(endMs)) return nowMs >= endMs
+  }
+  return date < londonTodayDateString(nowMs)
 }
