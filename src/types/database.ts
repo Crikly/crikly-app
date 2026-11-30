@@ -1488,6 +1488,7 @@ export type Database = {
           enrolment_reference: string | null
           id: string
           joined_at_session_number: number
+          late_join_policy: string | null
           parent_total_pence: number | null
           participant_age: number | null
           participant_name: string | null
@@ -1515,6 +1516,7 @@ export type Database = {
           enrolment_reference?: string | null
           id?: string
           joined_at_session_number?: number
+          late_join_policy?: string | null
           parent_total_pence?: number | null
           participant_age?: number | null
           participant_name?: string | null
@@ -1542,6 +1544,7 @@ export type Database = {
           enrolment_reference?: string | null
           id?: string
           joined_at_session_number?: number
+          late_join_policy?: string | null
           parent_total_pence?: number | null
           participant_age?: number | null
           participant_name?: string | null
@@ -1669,6 +1672,7 @@ export type Database = {
           ends_at: string | null
           id: string
           image_url: string | null
+          late_join_policy: string
           late_joining_allowed: boolean
           max_spots: number
           min_participants: number | null
@@ -1706,6 +1710,7 @@ export type Database = {
           ends_at?: string | null
           id?: string
           image_url?: string | null
+          late_join_policy?: string
           late_joining_allowed?: boolean
           max_spots: number
           min_participants?: number | null
@@ -1743,6 +1748,7 @@ export type Database = {
           ends_at?: string | null
           id?: string
           image_url?: string | null
+          late_join_policy?: string
           late_joining_allowed?: boolean
           max_spots?: number
           min_participants?: number | null

@@ -1161,3 +1161,39 @@ describe('reconcile before park', () => {
     expect(body.shortfall_pence).toBe(COACH_AMOUNT - 100 - 1000)
   })
 })
+
+// ── LATE-JOIN-1: a late joiner is paid from their OWN stored amount ──────────
+
+describe('late-join (pro-rata) enrolment payout', () => {
+  // 4 of 6 sessions of a £135.00 block = 9000p. The enrolment row carries that
+  // amount; the programme's block price (13500) must play no part in the payout.
+  const PRO_RATA_AMOUNT = 9000
+  const BLOCK_PRICE = 13500
+  const FEE = 155
+
+  it('transfers the enrolment amount minus the ACTUAL fee, never the programme block price (BR-21)', async () => {
+    const insert = makeChain()
+    const update = makeChain()
+    const row = enrolmentRow(
+      { coach_amount_pence: PRO_RATA_AMOUNT, parent_total_pence: PRO_RATA_AMOUNT },
+      { block_price_pence: BLOCK_PRICE, block_session_count: 6, price_per_session_pence: BLOCK_PRICE },
+    )
+    const { from } = enrolmentScenario({ newEnrolments: [row], reread: row, writeChains: [insert, update] })
+    withAdminClient(from)
+    const stripe = withStripeMock({ fee: FEE })
+
+    const res = await call()
+    expect(res.status).toBe(200)
+    expect(await res.json()).toMatchObject({ checked: 1, transferred: 1, failed: 0, errors: 0 })
+
+    const inserted = insert.insert.mock.calls[0][0]
+    expect(inserted.amount_pence).toBe(8845)
+    expect(Number.isInteger(inserted.amount_pence)).toBe(true)
+
+    const [params] = stripe.transfers.create.mock.calls[0]
+    expect(params.amount).toBe(PRO_RATA_AMOUNT - FEE)
+    expect(params.amount).toBe(8845)
+    expect(params.amount).not.toBe(BLOCK_PRICE - FEE)
+    expect(stripe.transfers.create).toHaveBeenCalledTimes(1)
+  })
+})
