@@ -53,6 +53,7 @@ import { sendBookingConfirmation } from '@/lib/resend/send-booking-confirmation'
 import { buildBookingIcs, bookingIcsFilename } from '@/lib/calendar/ics'
 import { sendNewBookingNotification } from '@/lib/resend/send-new-booking-to-coach'
 import { sendProgrammeConfirmation } from '@/lib/resend/send-programme-confirmation'
+import { enrolmentSessionsSummary } from '@/lib/programmes/late-join-summary'
 import { sendOpsAlert } from '@/lib/resend/send-ops-alert'
 import { addMinutesToTime } from '@/lib/booking/guest-checkout'
 import { RELEASE_REASON_PI_CANCELLED, isReleaseReason } from '@/lib/booking/release'
@@ -948,7 +949,7 @@ async function handleEnrolmentSucceeded(intent: Stripe.PaymentIntent, enrolmentI
   // no-op at {confirmed:false} and never resend the email anyway.
   const { data: enrolmentRow, error: enrolmentReadError } = await adminSupabase
     .from('group_programme_enrolments')
-    .select('id, programme_id, enrolment_reference, payment_model, sessions_paid_for')
+    .select('id, programme_id, enrolment_reference, payment_model, sessions_paid_for, joined_at_session_number, late_join_policy')
     .eq('id', enrolmentId)
     .maybeSingle()
   if (enrolmentReadError || !enrolmentRow) {
@@ -1004,11 +1005,15 @@ async function handleEnrolmentSucceeded(intent: Stripe.PaymentIntent, enrolmentI
     }
   }
 
-  const paid = enrolment.sessions_paid_for ?? 0
-  const sessionsSummary =
-    enrolment.payment_model === 'block'
-      ? `Whole programme${paid > 0 ? ` · ${paid} sessions` : ''}`
-      : `${paid} session${paid !== 1 ? 's' : ''}`
+  // LATE-JOIN-1: email wording only. A late joiner's confirmation says which
+  // session they join at and, when the price was pro-rated, that it covers
+  // the remaining sessions. Same helper as the checkout summary.
+  const sessionsSummary = enrolmentSessionsSummary({
+    paymentModel: enrolment.payment_model === 'block' ? 'block' : 'per_session',
+    sessionsPaidFor: enrolment.sessions_paid_for,
+    joinedAtSessionNumber: enrolment.joined_at_session_number,
+    lateJoinPolicy: enrolment.late_join_policy,
+  })
 
   const sent = await sendProgrammeConfirmation({
     guestName: guestName || 'there',
