@@ -6,6 +6,7 @@
 // still status='active' and is surfaced as "Full" (derived from current_spots).
 
 import { createClient } from '@/lib/supabase/server'
+import { programmeBookability, type BookabilitySession } from '@/lib/programmes/bookability'
 import type { ProgrammeCardData } from '../ProgrammesCarousel'
 
 const DAY_ABBR = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
@@ -46,8 +47,38 @@ interface ProgrammeRow {
   payment_type: string
   venue_name: string | null
   starts_at: string | null
+  ends_at: string | null
   status: string
   image_url: string | null
+}
+
+/** PostgREST's default max-rows for an unbounded read. */
+const SESSION_READ_CAP = 1000
+
+interface ProgrammeSessionRow extends BookabilitySession {
+  group_programme_id: string
+}
+
+/**
+ * BUG-PAST-PROGRAMME: drop programmes that have ended (last non-cancelled
+ * session over, Europe/London) so the profile never offers "Reserve a spot"
+ * on a programme nobody can attend. Same rule the enrolment API enforces
+ * (src/lib/programmes/bookability.ts). Pure — exported for tests.
+ */
+export function filterBookableProgrammes<T extends Pick<ProgrammeRow, 'id' | 'ends_at'>>(
+  rows: T[],
+  sessions: ProgrammeSessionRow[],
+  nowMs: number,
+): T[] {
+  const byProgramme = new Map<string, ProgrammeSessionRow[]>()
+  for (const s of sessions) {
+    const list = byProgramme.get(s.group_programme_id) ?? []
+    list.push(s)
+    byProgramme.set(s.group_programme_id, list)
+  }
+  return rows.filter(
+    (r) => programmeBookability({ sessions: byProgramme.get(r.id) ?? [], endsAt: r.ends_at }, nowMs).open,
+  )
 }
 
 function buildSchedule(r: ProgrammeRow): string {
@@ -96,7 +127,7 @@ export async function fetchCoachProgrammes(coachProfileId: string): Promise<Prog
   const { data, error } = await supabase
     .from('group_programmes')
     .select(
-      'id, title, sport_id, age_groups, schedule_type, day_of_week, days_of_week, start_time, duration_minutes, max_spots, current_spots, price_per_session_pence, block_price_pence, block_session_count, payment_type, venue_name, starts_at, status, image_url',
+      'id, title, sport_id, age_groups, schedule_type, day_of_week, days_of_week, start_time, duration_minutes, max_spots, current_spots, price_per_session_pence, block_price_pence, block_session_count, payment_type, venue_name, starts_at, ends_at, status, image_url',
     )
     .eq('coach_profile_id', coachProfileId)
     .eq('model', 'programme')
@@ -106,7 +137,28 @@ export async function fetchCoachProgrammes(coachProfileId: string): Promise<Prog
 
   if (error || !data || data.length === 0) return []
 
-  const rows = data as ProgrammeRow[]
+  const allRows = data as ProgrammeRow[]
+
+  // BUG-PAST-PROGRAMME: read each programme's schedule and hide the ended
+  // ones. A failed read keeps every programme listed (open by default) — the
+  // enrolment API is the authoritative guard.
+  const { data: sessionData, error: sessionError } = await supabase
+    .from('group_programme_sessions')
+    .select('group_programme_id, session_date, start_time, end_time, status, slots')
+    .in('group_programme_id', allRows.map((r) => r.id))
+  // PostgREST caps an unbounded read (1000 rows by default). A truncated
+  // schedule could drop a programme's future sessions and make it look ended,
+  // so a read at the cap is treated like a failed read: list unfiltered.
+  const sessionRowsCapped = (sessionData?.length ?? 0) >= SESSION_READ_CAP
+  if (sessionError) {
+    console.error('[fetchCoachProgrammes] session read failed — listing unfiltered:', sessionError.message)
+  } else if (sessionRowsCapped) {
+    console.error('[fetchCoachProgrammes] session read hit the row cap — listing unfiltered')
+  }
+  const rows = sessionError || sessionRowsCapped
+    ? allRows
+    : filterBookableProgrammes(allRows, (sessionData ?? []) as ProgrammeSessionRow[], Date.now())
+  if (rows.length === 0) return []
 
   // Resolve sport names — group_programmes.sport_id has no FK to sports for a
   // nested join (same pattern as the coach API route), so look them up by id.

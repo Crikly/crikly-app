@@ -105,6 +105,9 @@ export default async function ProgrammeEnrolmentCheckoutPage({
     loadAuthedCheckout(),
   ])
   if (!programme) notFound()
+  // BUG-PAST-PROGRAMME: no checkout for a programme that has ended — a saved
+  // or shared checkout URL is not found. The enrolment API refuses it too.
+  if (!programme.enrolmentOpen) notFound()
 
   const isBlock = firstParam(sp.block) === 'true'
   const sessionsParam = firstParam(sp.sessions)

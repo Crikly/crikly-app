@@ -40,6 +40,7 @@ import { createClient } from '@/lib/supabase/server'
 import { getStripe } from '@/lib/stripe/client'
 import { parseSelectionList, type SlotSelection } from '@/lib/booking/slot-selection'
 import { expandSessionBlocks } from '@/lib/availability/campSlots'
+import { isSessionBlockOver, programmeBookability } from '@/lib/programmes/bookability'
 import { generateBookingReference, computeBookingTotals } from '@/lib/booking/guest-checkout'
 import { requireParentContext } from '@/lib/auth/require-parent'
 
@@ -133,12 +134,6 @@ function parseBody(raw: unknown): ParentEnrolmentInput | null {
     childProfileId,
     idempotencyToken: token,
   }
-}
-
-/** Today's local date as 'YYYY-MM-DD' for past-session filtering (server runs UTC). */
-function todayISO(): string {
-  const d = new Date()
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
 }
 
 export async function POST(request: NextRequest): Promise<NextResponse> {
@@ -245,7 +240,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
   const { data: programme, error: programmeError } = await supabase
     .from('group_programmes')
     .select(
-      'id, coach_profile_id, payment_type, price_per_session_pence, block_price_pence, block_session_count, max_spots, current_spots, currency, status, deleted_at, camp_mode',
+      'id, coach_profile_id, payment_type, price_per_session_pence, block_price_pence, block_session_count, max_spots, current_spots, currency, status, deleted_at, camp_mode, ends_at',
     )
     .eq('id', input.programmeId)
     .is('deleted_at', null)
@@ -260,6 +255,32 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
   }
   if (programme.payment_type !== input.paymentType) {
     return badRequest('payment_type_mismatch')
+  }
+
+  // BUG-PAST-PROGRAMME: a block enrolment buys the whole programme, so it is
+  // refused once the programme has ended (last non-cancelled session over, in
+  // Europe/London). Runs BEFORE pricing, the enrolment insert and the Stripe
+  // intent — nothing is written and nothing is charged. A programme that has
+  // started but not ended stays open (approved option D). The per-session
+  // path is guarded per selected session below. Camp + block is never a valid
+  // sale (rejected as camp_block_unsupported in pricing), so it skips the read.
+  if (input.paymentType === 'block_upfront' && !programme.camp_mode) {
+    const { data: scheduleRows, error: scheduleError } = await supabase
+      .from('group_programme_sessions')
+      .select('session_date, start_time, end_time, status, slots')
+      .eq('group_programme_id', programme.id)
+
+    if (scheduleError) {
+      console.error(`${LOG} programme sessions lookup failed:`, scheduleError)
+      return NextResponse.json({ error: 'internal_error' }, { status: 500 })
+    }
+    const bookability = programmeBookability(
+      { sessions: scheduleRows ?? [], endsAt: programme.ends_at },
+      Date.now(),
+    )
+    if (!bookability.open) {
+      return NextResponse.json({ error: 'programme_ended' }, { status: 409 })
+    }
   }
 
   // 5. Re-derive the canonical COACH price server-side (never trust the
@@ -285,11 +306,12 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       return NextResponse.json({ error: 'internal_error' }, { status: 500 })
     }
 
-    const today = todayISO()
+    // BUG-PAST-PROGRAMME 1c: a session is bookable until its END time in
+    // Europe/London (checked per selected block in the loop below) — not for
+    // the whole calendar day, and not on the server's UTC date.
+    const nowMs = Date.now()
     const usableById = new Map(
-      (sessionRows ?? [])
-        .filter((s) => s.status === 'scheduled' && s.session_date >= today)
-        .map((s) => [s.id, s]),
+      (sessionRows ?? []).filter((s) => s.status === 'scheduled').map((s) => [s.id, s]),
     )
 
     for (const sel of input.selections) {
@@ -297,10 +319,23 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       if (!session) {
         return NextResponse.json({ error: 'invalid_sessions' }, { status: 409 })
       }
-      const blockCount = programme.camp_mode
-        ? Math.max(1, expandSessionBlocks(session).length)
-        : 1
+      const blocks = programme.camp_mode ? expandSessionBlocks(session) : []
+      const blockCount = programme.camp_mode ? Math.max(1, blocks.length) : 1
       if (sel.slotIndex >= blockCount) {
+        return NextResponse.json({ error: 'invalid_sessions' }, { status: 409 })
+      }
+      // The selected block's own times (a camp afternoon outlives its
+      // morning); non-camp sessions are the row's single interval.
+      const block = blocks[sel.slotIndex]
+      const over = isSessionBlockOver(
+        {
+          date: session.session_date,
+          startTime: block?.startTime ?? session.start_time,
+          endTime: block?.endTime ?? session.end_time,
+        },
+        nowMs,
+      )
+      if (over) {
         return NextResponse.json({ error: 'invalid_sessions' }, { status: 409 })
       }
     }
