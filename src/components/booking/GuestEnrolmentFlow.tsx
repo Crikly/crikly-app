@@ -51,6 +51,7 @@ import {
   formatPence,
   type BookingSummary,
 } from '@/components/booking/BookingSummaryCard'
+import { PROGRAMME_ENDED_LABEL } from '@/constants/programmes'
 
 type EnrolmentError =
   | 'payment'
@@ -58,6 +59,7 @@ type EnrolmentError =
   | 'invalid_sessions'
   | 'slot_full'
   | 'child_not_found'
+  | 'programme_ended'
 
 /** PROGRAMME-CHILD-PICKER: the authed prefill plus the parent's saved
  * children (server-assembled — COPPA, never fetched client-side). Defined
@@ -500,6 +502,7 @@ function GuestEnrolmentForm({
           if (body.error === 'spots_taken') setError('spots_taken')
           else if (body.error === 'invalid_sessions') setError('invalid_sessions')
           else if (body.error === 'slot_full') setError('slot_full')
+          else if (body.error === 'programme_ended') setError('programme_ended')
           else setError('payment')
           return null
         }
@@ -549,6 +552,8 @@ function GuestEnrolmentForm({
         // BUG-23: a camp (session, slot) filled in the race window — the
         // parent was NOT charged; never show the "check your card" copy.
         else if (body.error === 'slot_full') setError('slot_full')
+        // BUG-PAST-PROGRAMME: refused before any charge — never "check your card".
+        else if (body.error === 'programme_ended') setError('programme_ended')
         else setError('payment')
         return null
       }
@@ -728,6 +733,13 @@ function GuestEnrolmentForm({
             <p className="font-medium">One of your selected sessions just filled up. You haven&apos;t been charged.</p>
             <Link href={programmeHref} className="mt-1 inline-block font-medium underline">
               Choose your sessions again
+            </Link>
+          </>
+        ) : error === 'programme_ended' ? (
+          <>
+            <p className="font-medium">{PROGRAMME_ENDED_LABEL}. You haven&apos;t been charged.</p>
+            <Link href={programmeHref} className="mt-1 inline-block font-medium underline">
+              Back to programme
             </Link>
           </>
         ) : error === 'child_not_found' ? (

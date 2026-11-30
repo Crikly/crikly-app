@@ -307,3 +307,27 @@ describe('ProgrammeSchedule — empty schedule', () => {
     expect(screen.queryByTestId('toggle-schedule')).not.toBeInTheDocument()
   })
 })
+
+// ─── BUG-PAST-PROGRAMME: ended programme ───────────────────────────────────────
+
+describe('ProgrammeSchedule — ended programme (enrolmentOpen=false)', () => {
+  it('shows "This programme has ended" and no enrol button', () => {
+    render(<ProgrammeSchedule {...DEFAULT_PROPS} enrolmentOpen={false} />)
+    expect(screen.getByTestId('programme-ended')).toHaveTextContent('This programme has ended')
+    expect(screen.queryByTestId('enrol-cta')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('enrol-cta-desktop')).not.toBeInTheDocument()
+    expect(screen.queryByText('Enrol once')).not.toBeInTheDocument()
+  })
+
+  it('still lists the schedule rows', () => {
+    render(<ProgrammeSchedule {...DEFAULT_PROPS} enrolmentOpen={false} />)
+    expect(screen.getAllByTestId('schedule-row')).toHaveLength(3)
+  })
+
+  it('an open programme (default) shows the enrol buttons and no ended notice', () => {
+    render(<ProgrammeSchedule {...DEFAULT_PROPS} />)
+    expect(screen.getByTestId('enrol-cta')).toBeInTheDocument()
+    expect(screen.getByTestId('enrol-cta-desktop')).toBeInTheDocument()
+    expect(screen.queryByTestId('programme-ended')).not.toBeInTheDocument()
+  })
+})
