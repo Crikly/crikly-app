@@ -96,6 +96,7 @@ export interface LateJoinQuote {
 }
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}/
+const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d/
 
 /**
  * The instant a session begins — the start of its FIRST time block. null when
@@ -106,6 +107,9 @@ export function sessionStartMs(session: BookabilitySession): number | null {
   const date = session.session_date.slice(0, 10)
   let earliest: number | null = null
   for (const block of expandSessionBlocks(session)) {
+    // A malformed time is unreadable, not an error: the London conversion
+    // throws on a non-numeric time, and this must fail open, never crash.
+    if (!TIME_RE.test(block.startTime)) return null
     const ms = londonSessionToMs(date, block.startTime)
     if (!Number.isFinite(ms)) return null
     if (earliest === null || ms < earliest) earliest = ms

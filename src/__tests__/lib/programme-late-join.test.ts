@@ -89,6 +89,11 @@ describe('sessionStartMs', () => {
     expect(sessionStartMs(session('2026-11-21', null, null))).toBeNull()
     expect(sessionStartMs(session('not-a-date'))).toBeNull()
   })
+
+  it('is null (never throws) for a malformed start time', () => {
+    expect(sessionStartMs(session('2026-11-21', 'abc', '11:00:00'))).toBeNull()
+    expect(sessionStartMs(session('2026-11-21', '25:00:00', '26:00:00'))).toBeNull()
+  })
 })
 
 describe('proRataAmountPence', () => {
@@ -278,6 +283,16 @@ describe('lateJoinQuote — the schedule', () => {
 
   it.each(POLICIES)('%s: one live row with unreadable times fails OPEN at the block price', (policy) => {
     const rows = [...SIX_WEEKS.slice(0, 5), session('2026-12-26', null, null)]
+    expect(quote(policy, AFTER_SESSION_2, rows)).toMatchObject({
+      open: true,
+      started: false,
+      coachAmountPence: BLOCK_PRICE,
+      proRated: false,
+    })
+  })
+
+  it.each(POLICIES)('%s: a malformed start time fails OPEN at the block price (never throws)', (policy) => {
+    const rows = [...SIX_WEEKS.slice(0, 5), session('2026-12-26', 'abc', '11:00:00')]
     expect(quote(policy, AFTER_SESSION_2, rows)).toMatchObject({
       open: true,
       started: false,

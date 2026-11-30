@@ -1,8 +1,8 @@
 # Crikly — Design System
 
-**Version:** 1.4
-**Last Updated:** 2 July 2026
-**Changed:** v1.4 (DOCS-01) — 1-on-1 badge corrected teal→blue (`bg-blue-50` / `text-blue-800` / `border-l-blue-500`) and Ad hoc teal badge row added, matching shipped Schedule.tsx — per Lasith's UX-17 ruling: 1-on-1 = blue, ad hoc = teal. v1.3 (CF-DESIGN-SYS-RECONCILE) — locked 4 decisions: h1 canonical is `text-[28px] font-bold tracking-tight text-gray-900` (was text-2xl/24px/600); card border radius is 14px (was 12px in the Cards block — reconciled with the Border Radius table); primary button hover is brand-700 #0066AA (was brand-800 #0C447C); added Programme badge row (purple). v1.2 (BUG-GO-LIVE-PATH) — added 🎉 celebration emoji exception for one-off success modals (Go Live, first booking, milestones; H1 only, never in nav/labels/buttons/chrome). v1.1 (April 2026) — Card rules, layout backgrounds, interaction patterns, onboarding patterns, no-emoji rule.
+**Version:** 1.5
+**Last Updated:** 30 November 2026
+**Changed:** v1.5 (LATE-JOIN-1) — Option list (single choice) spec added for the coach's late-join rule picker. Previous: v1.4 (DOCS-01) — 1-on-1 badge corrected teal→blue (`bg-blue-50` / `text-blue-800` / `border-l-blue-500`) and Ad hoc teal badge row added, matching shipped Schedule.tsx — per Lasith's UX-17 ruling: 1-on-1 = blue, ad hoc = teal. v1.3 (CF-DESIGN-SYS-RECONCILE) — locked 4 decisions: h1 canonical is `text-[28px] font-bold tracking-tight text-gray-900` (was text-2xl/24px/600); card border radius is 14px (was 12px in the Cards block — reconciled with the Border Radius table); primary button hover is brand-700 #0066AA (was brand-800 #0C447C); added Programme badge row (purple). v1.2 (BUG-GO-LIVE-PATH) — added 🎉 celebration emoji exception for one-off success modals (Go Live, first booking, milestones; H1 only, never in nav/labels/buttons/chrome). v1.1 (April 2026) — Card rules, layout backgrounds, interaction patterns, onboarding patterns, no-emoji rule.
 **Applies to:** Web PWA (Tailwind/Next.js) + Flutter Mobile (Phase 2)
 
 Single source of truth for all visual decisions. Every colour, font,
@@ -211,6 +211,24 @@ text-[28px] font-bold tracking-tight text-gray-900
 - NO left border accents on cards
 - Selected state exception: 1.5px solid #0077CC border ONLY
   for selectable option cards (sport chips, category tiles)
+
+### Option list (single choice) — LateJoinPolicyPicker
+
+`src/components/coach/shared/LateJoinPolicyPicker.tsx` (LATE-JOIN-1). A
+vertical single-choice list for a decision that needs a sentence of
+explanation per option — used for the coach's late-join rule on the programme
+create and edit forms.
+
+- `role="radiogroup"` labelled by its question; each option is a full-width
+  `role="radio"` button with `aria-checked`.
+- Option: title (`text-sm font-semibold text-neutral-900`) + one-line
+  description (`text-sm text-neutral-600`), radio dot on the left.
+- Selected state follows the selectable-card exception above: 1.5px
+  `border-brand-600`, `bg-neutral-50`, filled brand dot with a check.
+  Unselected: 1.5px `border-neutral-100`, white.
+- Wording lives in `src/constants/programmes.ts` (`LATE_JOIN_OPTIONS`) — never
+  inline in a form.
+- Tokens only; no hex, no inline styles.
 
 ### Layout — Page Backgrounds
 

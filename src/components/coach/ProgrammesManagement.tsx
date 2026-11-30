@@ -1,5 +1,7 @@
 'use client'
 import React, { useState, useEffect, useCallback } from 'react'
+import { parseLateJoinPolicy, type LateJoinPolicy } from '@/lib/programmes/late-join'
+import { LATE_JOIN_OPTIONS } from '@/constants/programmes'
 import { useRouter } from 'next/navigation'
 import { AlertTriangle, Calendar, Clock, Info, MapPin, Plus, BookOpen, Image as ImageIcon } from 'lucide-react'
 import { ShareCardModal } from './ShareCardModal'
@@ -36,6 +38,8 @@ interface ProgrammeResponse {
   price_per_session_pence: number
   block_price_pence: number | null
   block_session_count: number | null
+  /** LATE-JOIN-1 */
+  late_join_policy?: string
   currency: string
   status: string
   created_at: string
@@ -74,6 +78,8 @@ interface Programme {
   duration_minutes: number
   block_price_pence: number | null
   block_session_count: number | null
+  /** LATE-JOIN-1: the coach's late-join rule (shown for block programmes). */
+  late_join_policy: LateJoinPolicy
   /** CF-PROGRAMMES-IMAGE-PICKER: forward-compatible. Card UI not yet rendering
    *  this — tracked as OPP-PROGRAMMES-CARD-IMAGE-HEADER. Used today only by
    *  the dashboard GroupCard and the EditProgramme picker on load. */
@@ -246,6 +252,7 @@ export function ProgrammesManagement() {
           duration_minutes: prog.duration_minutes,
           block_price_pence: prog.block_price_pence,
           block_session_count: prog.block_session_count,
+          late_join_policy: parseLateJoinPolicy(prog.late_join_policy),
           image_url: prog.image_url ?? null,
           age_groups: Array.isArray(prog.age_groups) ? prog.age_groups : [],
           starts_at: prog.starts_at ?? null,
@@ -1104,6 +1111,19 @@ function ProgrammeDetailModal({
               <span className="text-[14px] text-[#64748B]">{pricePer}</span>
             </div>
           </div>
+
+          {/* LATE-JOIN-1: the late-join rule — block programmes only. */}
+          {programme.payment_type === 'block_upfront' && (
+            <div className="mt-[22px]" data-testid="programme-late-join-rule">
+              <div className="text-xs font-medium text-neutral-600 uppercase tracking-[0.08em] mb-[10px]">Late joining</div>
+              <div className="text-sm font-medium text-neutral-900">
+                {LATE_JOIN_OPTIONS[programme.late_join_policy].short}
+              </div>
+              <div className="text-sm text-neutral-600 mt-0.5">
+                {LATE_JOIN_OPTIONS[programme.late_join_policy].description}
+              </div>
+            </div>
+          )}
 
           {/* Venue (optional) */}
           {programme.venue_name && (

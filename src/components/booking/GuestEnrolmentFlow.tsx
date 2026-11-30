@@ -51,7 +51,7 @@ import {
   formatPence,
   type BookingSummary,
 } from '@/components/booking/BookingSummaryCard'
-import { PROGRAMME_ENDED_LABEL } from '@/constants/programmes'
+import { LATE_JOIN_CLOSED_LABEL, PROGRAMME_ENDED_LABEL } from '@/constants/programmes'
 
 type EnrolmentError =
   | 'payment'
@@ -60,6 +60,8 @@ type EnrolmentError =
   | 'slot_full'
   | 'child_not_found'
   | 'programme_ended'
+  | 'late_join_closed'
+  | 'price_changed'
 
 /** PROGRAMME-CHILD-PICKER: the authed prefill plus the parent's saved
  * children (server-assembled — COPPA, never fetched client-side). Defined
@@ -415,6 +417,13 @@ function GuestEnrolmentForm({
   }
 
   const totalPence = summary.sessionFeePence + summary.platformFeePence
+  // LATE-JOIN-1: a block enrolment tells the server the total this page is
+  // showing. The server never uses it as a price — it refuses (price_changed)
+  // when its own figure differs, so a parent is never charged an amount they
+  // were not shown (a session started, or the coach changed the rule or
+  // price, after this page loaded). Per-session totals are unaffected.
+  const expectedTotal: { expectedTotalPence?: number } =
+    paymentType === 'block_upfront' ? { expectedTotalPence: totalPence } : {}
   const programmeHref = `/coaches/${coachId}/programmes/${programmeId}`
   const billingSummary =
     [form.address, form.townCity, form.postcode].filter(Boolean).join(', ') ||
@@ -488,6 +497,7 @@ function GuestEnrolmentForm({
             selectedSessionIds,
             ...participant,
             idempotencyToken,
+            ...expectedTotal,
           }),
         })
 
@@ -503,6 +513,8 @@ function GuestEnrolmentForm({
           else if (body.error === 'invalid_sessions') setError('invalid_sessions')
           else if (body.error === 'slot_full') setError('slot_full')
           else if (body.error === 'programme_ended') setError('programme_ended')
+          else if (body.error === 'late_join_closed') setError('late_join_closed')
+          else if (body.error === 'price_changed') setError('price_changed')
           else setError('payment')
           return null
         }
@@ -542,6 +554,7 @@ function GuestEnrolmentForm({
           participantAge,
           idempotencyToken,
           guest,
+          ...expectedTotal,
         }),
       })
 
@@ -554,6 +567,9 @@ function GuestEnrolmentForm({
         else if (body.error === 'slot_full') setError('slot_full')
         // BUG-PAST-PROGRAMME: refused before any charge — never "check your card".
         else if (body.error === 'programme_ended') setError('programme_ended')
+        // LATE-JOIN-1: both are refused before any charge — never "check your card".
+        else if (body.error === 'late_join_closed') setError('late_join_closed')
+        else if (body.error === 'price_changed') setError('price_changed')
         else setError('payment')
         return null
       }
@@ -740,6 +756,22 @@ function GuestEnrolmentForm({
             <p className="font-medium">{PROGRAMME_ENDED_LABEL}. You haven&apos;t been charged.</p>
             <Link href={programmeHref} className="mt-1 inline-block font-medium underline">
               Back to programme
+            </Link>
+          </>
+        ) : error === 'late_join_closed' ? (
+          <>
+            <p className="font-medium">{LATE_JOIN_CLOSED_LABEL}. You haven&apos;t been charged.</p>
+            <Link href={programmeHref} className="mt-1 inline-block font-medium underline">
+              Back to programme
+            </Link>
+          </>
+        ) : error === 'price_changed' ? (
+          <>
+            <p className="font-medium">
+              The price of this programme has changed since you opened this page. You haven&apos;t been charged.
+            </p>
+            <Link href={programmeHref} className="mt-1 inline-block font-medium underline">
+              See the current price
             </Link>
           </>
         ) : error === 'child_not_found' ? (

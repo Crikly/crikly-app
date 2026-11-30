@@ -24,6 +24,7 @@ import React from 'react'
 import { render, screen, within, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import type { BookingSummary } from '@/components/booking/BookingSummaryCard'
+import { LATE_JOIN_CLOSED_LABEL } from '@/constants/programmes'
 
 // ── Stripe mocks (must appear before any component import) ───────────────────
 //
@@ -1512,5 +1513,223 @@ describe('GuestEnrolmentFlow — programme_ended error (initialError)', () => {
       `/coaches/${COACH_ID}/programmes/${PROGRAMME_ID}`,
     )
     expect(within(alert).queryByText(/check your card/i)).not.toBeInTheDocument()
+  })
+})
+
+// ── LATE-JOIN-1: stale-total guard and late-join refusal ──────────────────────
+
+describe('GuestEnrolmentFlow — late join (LATE-JOIN-1)', () => {
+  const SESSION_IDS = ['session-uuid-001', 'session-uuid-002']
+  const AUTHED = {
+    fullName: 'Pat Parent',
+    email: 'parent@example.com',
+    phone: '07700 900000',
+    townCity: 'London',
+    postcode: 'SW1A 1AA',
+    childrenList: [],
+  }
+  const OK_RESPONSE = {
+    status: 200,
+    ok: true,
+    json: jest.fn().mockResolvedValue({
+      clientSecret: 'pi_test_secret',
+      enrolmentReference: ENROLMENT_REFERENCE,
+      enrolmentId: 'enrolment-uuid-001',
+    }),
+  } as unknown as Response
+
+  function mockFetchOnce(response: unknown): void {
+    global.fetch = jest.fn().mockResolvedValue(response)
+  }
+
+  function refusal(body: Record<string, unknown>): Response {
+    return { status: 409, ok: false, json: jest.fn().mockResolvedValue(body) } as unknown as Response
+  }
+
+  function postedBody(): Record<string, unknown> {
+    const [, init] = (global.fetch as jest.Mock).mock.calls[0] as [string, RequestInit]
+    return JSON.parse(init.body as string) as Record<string, unknown>
+  }
+
+  function renderBlock(authed: boolean = false): void {
+    render(
+      <GuestEnrolmentFlow
+        coachId={COACH_ID}
+        programmeId={PROGRAMME_ID}
+        paymentType="block_upfront"
+        selectedSessionIds={[]}
+        summary={SUMMARY}
+        authedCheckout={authed ? AUTHED : null}
+      />,
+    )
+  }
+
+  beforeEach(() => {
+    stripeModule.__mockSubmit.mockResolvedValue({ error: null })
+    stripeModule.__mockConfirmPayment.mockResolvedValue({ error: null })
+  })
+
+  describe('expectedTotalPence in the request', () => {
+    it('guest block checkout sends the displayed total (sessionFee + platformFee)', async () => {
+      mockFetchOnce(OK_RESPONSE)
+      renderBlock(false)
+      await clickPay(userEvent.setup())
+      await waitFor(() => expect(global.fetch).toHaveBeenCalled())
+      expect(global.fetch).toHaveBeenCalledWith('/api/guest/programme-enrolments', expect.anything())
+      const body = postedBody()
+      expect(body.expectedTotalPence).toBe(SUMMARY.sessionFeePence + SUMMARY.platformFeePence)
+      expect(body.expectedTotalPence).toBe(24640)
+      expect(Number.isInteger(body.expectedTotalPence)).toBe(true)
+    })
+
+    it('authed block checkout sends the displayed total to the parent route', async () => {
+      mockFetchOnce(OK_RESPONSE)
+      renderBlock(true)
+      await clickPay(userEvent.setup())
+      await waitFor(() => expect(global.fetch).toHaveBeenCalled())
+      expect(global.fetch).toHaveBeenCalledWith('/api/parent/programme-enrolments', expect.anything())
+      expect(postedBody().expectedTotalPence).toBe(24640)
+    })
+
+    it('guest per-session checkout does not send the key', async () => {
+      mockFetchOnce(OK_RESPONSE)
+      render(
+        <GuestEnrolmentFlow
+          coachId={COACH_ID}
+          programmeId={PROGRAMME_ID}
+          paymentType="per_session"
+          selectedSessionIds={SESSION_IDS}
+          summary={SUMMARY}
+        />,
+      )
+      await clickPay(userEvent.setup())
+      await waitFor(() => expect(global.fetch).toHaveBeenCalled())
+      expect('expectedTotalPence' in postedBody()).toBe(false)
+    })
+
+    it('authed per-session checkout does not send the key', async () => {
+      mockFetchOnce(OK_RESPONSE)
+      render(
+        <GuestEnrolmentFlow
+          coachId={COACH_ID}
+          programmeId={PROGRAMME_ID}
+          paymentType="per_session"
+          selectedSessionIds={SESSION_IDS}
+          summary={SUMMARY}
+          authedCheckout={AUTHED}
+        />,
+      )
+      await clickPay(userEvent.setup())
+      await waitFor(() => expect(global.fetch).toHaveBeenCalled())
+      expect('expectedTotalPence' in postedBody()).toBe(false)
+    })
+  })
+
+  describe('409 price_changed — a stale total is refused with nothing charged', () => {
+    it('sends the stale total the page displayed, then tells the parent the price changed and nothing was charged', async () => {
+      // The server now prices the programme at 9900p; this page still shows 24640p.
+      mockFetchOnce(refusal({ error: 'price_changed', totalPence: 9900 }))
+      renderBlock(false)
+      await clickPay(userEvent.setup())
+
+      const alert = await waitFor(() => {
+        const found = screen.getAllByRole('alert')[0]
+        expect(within(found).getByText(/price of this programme has changed/i)).toBeInTheDocument()
+        return found
+      })
+
+      // The request carried the stale figure the page was showing.
+      expect(postedBody().expectedTotalPence).toBe(24640)
+      expect(within(alert).getByText(/You haven.t been charged\./i)).toBeInTheDocument()
+      expect(within(alert).getByRole('link', { name: /See the current price/i })).toHaveAttribute(
+        'href',
+        `/coaches/${COACH_ID}/programmes/${PROGRAMME_ID}`,
+      )
+      expect(within(alert).queryByText(/check your card/i)).not.toBeInTheDocument()
+
+      // Nothing charged: Stripe was never asked to take payment, no confirmation.
+      expect(stripeModule.__mockConfirmPayment).not.toHaveBeenCalled()
+      expect(screen.queryByText("You're enrolled!")).not.toBeInTheDocument()
+    })
+
+    it('behaves the same for a signed-in parent (parent route)', async () => {
+      mockFetchOnce(refusal({ error: 'price_changed', totalPence: 9900 }))
+      renderBlock(true)
+      await clickPay(userEvent.setup())
+
+      await waitFor(() => {
+        expect(within(screen.getAllByRole('alert')[0]).getByText(/price of this programme has changed/i)).toBeInTheDocument()
+      })
+      expect(global.fetch).toHaveBeenCalledWith('/api/parent/programme-enrolments', expect.anything())
+      expect(postedBody().expectedTotalPence).toBe(24640)
+      expect(stripeModule.__mockConfirmPayment).not.toHaveBeenCalled()
+      expect(screen.queryByText("You're enrolled!")).not.toBeInTheDocument()
+    })
+  })
+
+  describe('409 late_join_closed', () => {
+    it('shows the closed wording and that nothing was charged, and never confirms payment', async () => {
+      mockFetchOnce(refusal({ error: 'late_join_closed' }))
+      renderBlock(false)
+      await clickPay(userEvent.setup())
+
+      const alert = await waitFor(() => {
+        const found = screen.getAllByRole('alert')[0]
+        expect(within(found).getByText(new RegExp(LATE_JOIN_CLOSED_LABEL))).toBeInTheDocument()
+        return found
+      })
+      expect(within(alert).getByText(/You haven.t been charged\./i)).toBeInTheDocument()
+      expect(within(alert).getByRole('link', { name: /Back to programme/i })).toHaveAttribute(
+        'href',
+        `/coaches/${COACH_ID}/programmes/${PROGRAMME_ID}`,
+      )
+      expect(stripeModule.__mockConfirmPayment).not.toHaveBeenCalled()
+      expect(screen.queryByText("You're enrolled!")).not.toBeInTheDocument()
+    })
+
+    it('behaves the same for a signed-in parent (parent route)', async () => {
+      mockFetchOnce(refusal({ error: 'late_join_closed' }))
+      renderBlock(true)
+      await clickPay(userEvent.setup())
+
+      await waitFor(() => {
+        expect(within(screen.getAllByRole('alert')[0]).getByText(new RegExp(LATE_JOIN_CLOSED_LABEL))).toBeInTheDocument()
+      })
+      expect(stripeModule.__mockConfirmPayment).not.toHaveBeenCalled()
+    })
+  })
+
+  describe('initialError', () => {
+    it('late_join_closed renders the closed wording with a link back', () => {
+      render(
+        <GuestEnrolmentFlow
+          coachId={COACH_ID}
+          programmeId={PROGRAMME_ID}
+          paymentType="block_upfront"
+          selectedSessionIds={[]}
+          summary={SUMMARY}
+          initialError="late_join_closed"
+        />,
+      )
+      const alert = screen.getAllByRole('alert')[0]
+      expect(within(alert).getByText(new RegExp(LATE_JOIN_CLOSED_LABEL))).toBeInTheDocument()
+      expect(within(alert).getByRole('link', { name: /Back to programme/i })).toBeInTheDocument()
+    })
+
+    it('price_changed renders the price-changed wording with a link to the current price', () => {
+      render(
+        <GuestEnrolmentFlow
+          coachId={COACH_ID}
+          programmeId={PROGRAMME_ID}
+          paymentType="block_upfront"
+          selectedSessionIds={[]}
+          summary={SUMMARY}
+          initialError="price_changed"
+        />,
+      )
+      const alert = screen.getAllByRole('alert')[0]
+      expect(within(alert).getByText(/price of this programme has changed/i)).toBeInTheDocument()
+      expect(within(alert).getByRole('link', { name: /See the current price/i })).toBeInTheDocument()
+    })
   })
 })

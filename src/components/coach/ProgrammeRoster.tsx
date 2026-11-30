@@ -226,7 +226,10 @@ export function ProgrammeRoster({ programmeId }: { programmeId: string }) {
                   )}
                   <div className="flex items-center gap-2 flex-wrap">
                     {enrolment.joined_at_session_number > 1 && (
-                      <span className="text-[11px] text-gray-400 bg-gray-50 px-2 py-0.5 rounded-full">
+                      <span
+                        data-testid="roster-joined-session"
+                        className="text-xs font-medium text-gray-600 bg-gray-100 px-2 py-0.5 rounded-full"
+                      >
                         Joined session {enrolment.joined_at_session_number}
                       </span>
                     )}

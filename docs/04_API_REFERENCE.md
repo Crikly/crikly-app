@@ -792,6 +792,7 @@ Guest (logged-out) group-programme enrolment checkout. Same shape as `/api/guest
 `selectedSessionIds` is required and non-empty for `paymentType: "per_session"`; ignored for `"block_upfront"`.
 
 `expectedTotalPence` (optional integer, LATE-JOIN-1): the parent total the checkout page displayed. It is never used as a price — the server compares it with its own figure and answers `409 price_changed` when they differ. Block path only; ignored for `per_session`.
+The checkout (`GuestEnrolmentFlow`) always sends it for a block enrolment, on both the guest and the signed-in parent route.
 
 **Slot-selection wire format (BUG-23):** each entry is `"uuid"` (slot 0 — the only block of a non-camp session; unchanged) or `"uuid.N"` (block N of a camp-mode session, ordinal into `group_programme_sessions.slots`). Entries are validated per PAIR server-side (session in programme, scheduled, not past, `N` < the session's real block count; non-camp rejects `N > 0`) and deduped by pair. **Each pair is one session at the per-session price** — a full camp day (both slots) = 2 pairs = 2×, commission on top (BR-01). Camp junction rows are written via `reserve_camp_slot_sessions()` — an atomic per-slot capacity reservation, so a losing racer 409s BEFORE any Stripe intent exists; occupancy counts succeeded enrolments + pending holds under 15 minutes. Camp programmes are `per_session` only (approved ruling).
 
