@@ -1868,6 +1868,108 @@ describe('POST /api/webhooks/stripe — handleEnrolmentSucceeded (P-00c-ENROL)',
   })
 })
 
+// ── LATE-JOIN-1: confirmation-email wording for late joiners ──────────────────
+//
+// Only the email's sessionsSummary changed. The amount charged is never
+// re-derived: totalPence is still intent.amount.
+
+describe('POST /api/webhooks/stripe — enrolment confirmation email wording (LATE-JOIN-1)', () => {
+  type EmailArgs = { sessionsSummary: string; totalPence: number }
+
+  async function emailFor(enrolmentOverrides: Record<string, unknown>): Promise<{
+    email: EmailArgs
+    selectArg: string
+    mockRpc: MockFn
+    intentAmount: number
+  }> {
+    const { enrolmentChain, mockRpc, intent } = setupEnrolmentMocks()
+    enrolmentChain.maybeSingle = jest.fn().mockResolvedValue({
+      data: { ...CONFIRMED_ENROLMENT, ...enrolmentOverrides },
+      error: null,
+    })
+    await callPost('{}')
+    const email = (sendProgrammeConfirmation as MockFn).mock.calls[0][0] as EmailArgs
+    const selectArg = (enrolmentChain.select as MockFn).mock.calls[0][0] as string
+    return { email, selectArg, mockRpc, intentAmount: intent.amount }
+  }
+
+  it('reads joined_at_session_number and late_join_policy back with the enrolment', async () => {
+    const { selectArg } = await emailFor({})
+    expect(selectArg).toContain('joined_at_session_number')
+    expect(selectArg).toContain('late_join_policy')
+  })
+
+  it('keeps "Whole programme · N sessions" for a normal block enrolment (no late-join fields)', async () => {
+    const { email } = await emailFor({ sessions_paid_for: 8 })
+    expect(email.sessionsSummary).toBe('Whole programme · 8 sessions')
+  })
+
+  it('keeps "Whole programme · N sessions" for a block enrolment joined from session 1', async () => {
+    const { email } = await emailFor({
+      sessions_paid_for: 6,
+      joined_at_session_number: 1,
+      late_join_policy: 'pro_rata',
+    })
+    expect(email.sessionsSummary).toBe('Whole programme · 6 sessions')
+  })
+
+  it('describes a pro-rata late joiner as "4 remaining sessions · joining from session 3"', async () => {
+    const { email } = await emailFor({
+      sessions_paid_for: 4,
+      joined_at_session_number: 3,
+      late_join_policy: 'pro_rata',
+    })
+    expect(email.sessionsSummary).toBe('4 remaining sessions · joining from session 3')
+  })
+
+  it('describes a full-price late joiner as "Whole programme · 6 sessions · joining from session 3"', async () => {
+    const { email } = await emailFor({
+      sessions_paid_for: 6,
+      joined_at_session_number: 3,
+      late_join_policy: 'full_price',
+    })
+    expect(email.sessionsSummary).toBe('Whole programme · 6 sessions · joining from session 3')
+  })
+
+  it('leaves a per-session enrolment summary unchanged', async () => {
+    const { email } = await emailFor({
+      payment_model: 'per_session',
+      sessions_paid_for: 3,
+      joined_at_session_number: 3,
+      late_join_policy: 'pro_rata',
+    })
+    expect(email.sessionsSummary).toBe('3 sessions')
+  })
+
+  it('still passes intent.amount as totalPence for a pro-rata late joiner (amount is never re-derived)', async () => {
+    const { email, intentAmount } = await emailFor({
+      sessions_paid_for: 4,
+      joined_at_session_number: 3,
+      late_join_policy: 'pro_rata',
+    })
+    expect(email.totalPence).toBe(intentAmount)
+    expect(Number.isInteger(email.totalPence)).toBe(true)
+  })
+
+  it('still confirms through the same RPC arguments for a late joiner', async () => {
+    const { mockRpc, intentAmount } = await emailFor({ joined_at_session_number: 3, late_join_policy: 'pro_rata' })
+    expect(mockRpc).toHaveBeenCalledTimes(1)
+    expect(mockRpc).toHaveBeenCalledWith('confirm_programme_enrolment', {
+      p_enrolment_id: ENROLMENT_ID,
+      p_intent_id: 'pi_test_enrolment',
+      p_amount_pence: intentAmount,
+      p_currency: 'GBP',
+    })
+  })
+
+  it('sends no email for a late joiner when the RPC reports confirmed:false (redelivery)', async () => {
+    setupEnrolmentMocks({ rpcResult: { confirmed: false, spot_claimed: false } })
+    const res = await callPost('{}')
+    expect(res.status).toBe(200)
+    expect(sendProgrammeConfirmation).not.toHaveBeenCalled()
+  })
+})
+
 // ── payment_intent.payment_failed — enrolment failure path ────────────────────
 //
 // When a failed intent has metadata.enrolment_id, the route also marks the

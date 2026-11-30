@@ -21,8 +21,9 @@ jest.mock('next/navigation', () => ({
   useRouter: () => ({ push: mockPush }),
 }))
 
+import { LATE_JOIN_CLOSED_LABEL } from '@/constants/programmes'
 import { ProgrammeSchedule } from '@/app/coaches/[id]/programmes/[programmeId]/_components/ProgrammeSchedule'
-import type { ScheduleRow } from '@/app/coaches/[id]/programmes/[programmeId]/_components/_data/programmeDetail'
+import type { LateJoinView, ScheduleRow } from '@/app/coaches/[id]/programmes/[programmeId]/_components/_data/programmeDetail'
 
 // ─── Fixtures ──────────────────────────────────────────────────────────────────
 
@@ -329,5 +330,177 @@ describe('ProgrammeSchedule — ended programme (enrolmentOpen=false)', () => {
     expect(screen.getByTestId('enrol-cta')).toBeInTheDocument()
     expect(screen.getByTestId('enrol-cta-desktop')).toBeInTheDocument()
     expect(screen.queryByTestId('programme-ended')).not.toBeInTheDocument()
+  })
+})
+
+// ─── LATE-JOIN-1: late-join notice, price and closed state ─────────────────────
+
+function makeLateJoin(overrides: Partial<LateJoinView> = {}): LateJoinView {
+  return {
+    policy: 'full_price',
+    open: true,
+    started: true,
+    proRated: false,
+    joinSessionNumber: 3,
+    totalSessions: 6,
+    remainingSessions: 4,
+    joinDateLabel: null,
+    coachAmountPence: 13500,
+    ...overrides,
+  }
+}
+
+function startedRows(total: number, started: number): ScheduleRow[] {
+  return makeRows(total).map((r, i) => ({ ...r, started: i < started }))
+}
+
+describe('ProgrammeSchedule — late join (LATE-JOIN-1)', () => {
+  const BLOCK_PROPS = { ...DEFAULT_PROPS, schedule: startedRows(6, 2), sessionCount: 6, blockTotalPence: 22400 }
+
+  it('with lateJoin omitted shows no notice and the whole-programme CTA', () => {
+    render(<ProgrammeSchedule {...BLOCK_PROPS} />)
+    expect(screen.queryByTestId('late-join-notice')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('late-join-closed')).not.toBeInTheDocument()
+    expect(screen.getAllByText('Enrol for full programme — £246.40').length).toBeGreaterThanOrEqual(1)
+  })
+
+  it('with lateJoin null shows no notice and the whole-programme CTA', () => {
+    render(<ProgrammeSchedule {...BLOCK_PROPS} lateJoin={null} />)
+    expect(screen.queryByTestId('late-join-notice')).not.toBeInTheDocument()
+    expect(screen.getAllByText('Enrol for full programme — £246.40').length).toBeGreaterThanOrEqual(1)
+  })
+
+  it('a block that has not started shows no notice and the whole-programme CTA', () => {
+    render(
+      <ProgrammeSchedule
+        {...BLOCK_PROPS}
+        schedule={startedRows(6, 0)}
+        lateJoin={makeLateJoin({ started: false, joinSessionNumber: 1, remainingSessions: 6, coachAmountPence: 22400 })}
+      />,
+    )
+    expect(screen.queryByTestId('late-join-notice')).not.toBeInTheDocument()
+    expect(screen.getAllByText('Enrol for full programme — £246.40').length).toBeGreaterThanOrEqual(1)
+  })
+
+  describe('started, full price', () => {
+    it('shows the notice with the join point and the whole-programme sentence', () => {
+      render(<ProgrammeSchedule {...BLOCK_PROPS} lateJoin={makeLateJoin()} />)
+      const notice = screen.getByTestId('late-join-notice')
+      expect(notice).toHaveTextContent('You would join from session 3 of 6')
+      expect(notice).toHaveTextContent(
+        'The price is for the whole programme, including the sessions that have already taken place.',
+      )
+      expect(notice).not.toHaveTextContent('remaining session')
+    })
+
+    it('keeps the full block price on the CTA', () => {
+      render(<ProgrammeSchedule {...BLOCK_PROPS} lateJoin={makeLateJoin({ coachAmountPence: 22400 })} />)
+      expect(screen.getAllByText('Enrol for full programme — £246.40').length).toBeGreaterThanOrEqual(1)
+    })
+
+    it('includes the join date when one is given', () => {
+      render(<ProgrammeSchedule {...BLOCK_PROPS} lateJoin={makeLateJoin({ joinDateLabel: 'Sat 5 December' })} />)
+      expect(screen.getByTestId('late-join-notice')).toHaveTextContent('from session 3 of 6 (Sat 5 December).')
+    })
+  })
+
+  describe('started, pro-rata', () => {
+    const PRO_RATA = makeLateJoin({ policy: 'pro_rata', proRated: true, coachAmountPence: 9000 })
+
+    it('shows the notice saying only the remaining sessions are paid for', () => {
+      render(<ProgrammeSchedule {...BLOCK_PROPS} lateJoin={PRO_RATA} />)
+      const notice = screen.getByTestId('late-join-notice')
+      expect(notice).toHaveTextContent('You would join from session 3 of 6')
+      expect(notice).toHaveTextContent('You pay for the 4 remaining sessions only.')
+    })
+
+    it('BR-01: CTA is the remaining-sessions price with commission on top (9000p -> £99.00)', () => {
+      render(<ProgrammeSchedule {...BLOCK_PROPS} lateJoin={PRO_RATA} />)
+      expect(screen.getByTestId('enrol-cta')).toHaveTextContent('Enrol for 4 remaining sessions — £99.00')
+      expect(screen.getByTestId('enrol-cta-desktop')).toHaveTextContent('Enrol for 4 remaining sessions — £99.00')
+    })
+
+    it('does NOT show the whole block total', () => {
+      render(<ProgrammeSchedule {...BLOCK_PROPS} lateJoin={PRO_RATA} />)
+      expect(screen.queryByText(/£246\.40/)).not.toBeInTheDocument()
+      expect(screen.queryByText(/Enrol for full programme/)).not.toBeInTheDocument()
+    })
+
+    it('uses the singular for one remaining session', () => {
+      render(
+        <ProgrammeSchedule
+          {...BLOCK_PROPS}
+          lateJoin={makeLateJoin({ policy: 'pro_rata', proRated: true, remainingSessions: 1, coachAmountPence: 2250 })}
+        />,
+      )
+      expect(screen.getByTestId('late-join-notice')).toHaveTextContent('You pay for the 1 remaining session only.')
+      expect(screen.getByTestId('enrol-cta')).toHaveTextContent('Enrol for 1 remaining session — £24.75')
+    })
+
+    it('still navigates to the block checkout when the CTA is clicked', async () => {
+      const user = userEvent.setup()
+      render(<ProgrammeSchedule {...BLOCK_PROPS} lateJoin={PRO_RATA} />)
+      await user.click(screen.getByTestId('enrol-cta'))
+      expect(mockPush).toHaveBeenCalledWith(`/book/${COACH_ID}/programmes/${PROGRAMME_ID}?block=true`)
+    })
+  })
+
+  describe('closed to late joiners', () => {
+    const CLOSED = makeLateJoin({ policy: 'not_allowed', open: false, coachAmountPence: null })
+
+    it('shows the closed message from LATE_JOIN_CLOSED_LABEL', () => {
+      render(<ProgrammeSchedule {...BLOCK_PROPS} lateJoin={CLOSED} />)
+      expect(screen.getByTestId('late-join-closed')).toHaveTextContent(LATE_JOIN_CLOSED_LABEL)
+    })
+
+    it('shows no enrol buttons, no "Enrol once" badge and no notice', () => {
+      render(<ProgrammeSchedule {...BLOCK_PROPS} lateJoin={CLOSED} />)
+      expect(screen.queryByTestId('enrol-cta')).not.toBeInTheDocument()
+      expect(screen.queryByTestId('enrol-cta-desktop')).not.toBeInTheDocument()
+      expect(screen.queryByText('Enrol once')).not.toBeInTheDocument()
+      expect(screen.queryByTestId('late-join-notice')).not.toBeInTheDocument()
+    })
+
+    it('does not show the ended notice', () => {
+      render(<ProgrammeSchedule {...BLOCK_PROPS} lateJoin={CLOSED} />)
+      expect(screen.queryByTestId('programme-ended')).not.toBeInTheDocument()
+    })
+  })
+
+  describe('ended programme with a lateJoin value', () => {
+    it('shows programme-ended and none of the late-join elements', () => {
+      render(
+        <ProgrammeSchedule
+          {...BLOCK_PROPS}
+          enrolmentOpen={false}
+          lateJoin={makeLateJoin({ open: false, coachAmountPence: null })}
+        />,
+      )
+      expect(screen.getByTestId('programme-ended')).toBeInTheDocument()
+      expect(screen.queryByTestId('late-join-closed')).not.toBeInTheDocument()
+      expect(screen.queryByTestId('late-join-notice')).not.toBeInTheDocument()
+      expect(screen.queryByTestId('enrol-cta')).not.toBeInTheDocument()
+    })
+  })
+
+  describe('started rows', () => {
+    it('labels started sessions "Started" and leaves later sessions with their time', () => {
+      render(<ProgrammeSchedule {...BLOCK_PROPS} lateJoin={makeLateJoin()} />)
+      const rows = screen.getAllByTestId('schedule-row')
+      expect(rows[0]).toHaveTextContent('Started')
+      expect(rows[1]).toHaveTextContent('Started')
+      expect(rows[2]).toHaveTextContent('9–10am')
+      expect(rows[2]).not.toHaveTextContent('Started')
+    })
+
+    it('does not label rows "Started" when lateJoin is omitted', () => {
+      render(<ProgrammeSchedule {...BLOCK_PROPS} />)
+      expect(screen.queryByText('Started')).not.toBeInTheDocument()
+    })
+
+    it('does not label rows "Started" once the programme has ended', () => {
+      render(<ProgrammeSchedule {...BLOCK_PROPS} enrolmentOpen={false} lateJoin={makeLateJoin()} />)
+      expect(screen.queryByText('Started')).not.toBeInTheDocument()
+    })
   })
 })

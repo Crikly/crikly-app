@@ -109,6 +109,10 @@ function CoachCard({ coach }: { coach: ProgrammeDetailView['coach'] }) {
 // ─── Programme details card (server) ───────────────────────────────────────────
 
 function ProgrammeDetailsCard({ programme }: { programme: ProgrammeDetailView }) {
+  // Ended (BUG-PAST-PROGRAMME) or closed to late joiners by the coach's rule
+  // (LATE-JOIN-1): nobody new can enrol, so capacity is not shown.
+  const acceptingEnrolments =
+    programme.enrolmentOpen && (programme.lateJoin === null || programme.lateJoin.open)
   const facts: { icon: ReactNode; label?: string; text: string }[] = [
     { icon: <CalendarDays className="w-[18px] h-[18px] text-gray-400 flex-shrink-0" strokeWidth={1.8} />, text: programme.scheduleLabel },
   ]
@@ -171,9 +175,10 @@ function ProgrammeDetailsCard({ programme }: { programme: ProgrammeDetailView })
       {/* BUG-PAST-PROGRAMME: "N spots left" on a programme nobody can join is
           misleading, so the capacity block is dropped once it has ended (the
           schedule below carries the "This programme has ended" notice). */}
-      {programme.enrolmentOpen && <div className="h-px bg-gray-200 my-4" />}
+      {/* LATE-JOIN-1: same when the coach's rule closes a started programme. */}
+      {acceptingEnrolments && <div className="h-px bg-gray-200 my-4" />}
 
-      {!programme.enrolmentOpen ? null : programme.campMode ? (
+      {!acceptingEnrolments ? null : programme.campMode ? (
         /* BUG-23 ruling 3: camp capacity is PER SLOT — a programme-level
            "N of M left" is meaningless (current_spots stays 0). State the
            per-session capacity; the live per-slot truth is on each row. */
@@ -241,6 +246,7 @@ export default async function ProgrammeDetailPage({
               scheduleLabel={programme.scheduleLabel}
               commissionRate={commissionRate}
               enrolmentOpen={programme.enrolmentOpen}
+              lateJoin={programme.lateJoin}
             />
           ) : (
             <SessionPicker

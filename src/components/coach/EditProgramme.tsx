@@ -5,6 +5,8 @@ import { ArrowLeft, Lock, Check, Calendar, RefreshCw, CreditCard, Layers, Loader
 import { VenueAutocomplete, type VenueSelection } from '@/components/coach/shared/LocationAutocomplete'
 import { ProgrammeImagePicker } from '@/components/coach/shared/ProgrammeImagePicker'
 import { PayoutEstimate } from '@/components/coach/shared/PayoutEstimate'
+import { LateJoinPolicyPicker } from '@/components/coach/shared/LateJoinPolicyPicker'
+import { DEFAULT_LATE_JOIN_POLICY, parseLateJoinPolicy, type LateJoinPolicy } from '@/lib/programmes/late-join'
 import { DatePicker, TimePicker, todayYYYYMMDD } from '@/components/ui'
 import { PROGRAMME_AGE_GROUPS, type ProgrammeAgeGroup, ALL_AGES_LABEL, isProgrammeAgeGroup, type SessionEntry } from './programmeConstants'
 import { generateProgrammeSessionDates } from '@/lib/programme-sessions'
@@ -34,6 +36,8 @@ interface FormData {
   payment_type: 'per_session' | 'block_upfront'
   price_pence: number
   block_session_count: number | null
+  /** LATE-JOIN-1: the coach's late-join rule (block programmes only). */
+  late_join_policy: LateJoinPolicy
   venue_name: string
   venue_address: string
   // CF-PROGRAMMES-IMAGE-PICKER: cover photo URL (Unsplash or upload).
@@ -238,6 +242,7 @@ export function EditProgramme({ programmeId }: { programmeId: string }) {
     payment_type: 'per_session',
     price_pence: 0,
     block_session_count: null,
+    late_join_policy: DEFAULT_LATE_JOIN_POLICY,
     venue_name: '',
     venue_address: '',
     image_url: null,
@@ -320,6 +325,7 @@ export function EditProgramme({ programmeId }: { programmeId: string }) {
               ? (data.block_price_pence || 0)
               : (data.price_per_session_pence || 0),
           block_session_count: data.block_session_count ?? null,
+          late_join_policy: parseLateJoinPolicy(data.late_join_policy),
           venue_name: data.venue_name || '',
           venue_address: data.venue_address || '',
           image_url: data.image_url ?? null,
@@ -396,6 +402,13 @@ export function EditProgramme({ programmeId }: { programmeId: string }) {
         venue_name: form.venue_name || null,
         venue_address: form.venue_address || null,
         image_url: form.image_url,
+      }
+
+      // LATE-JOIN-1: NOT part of the schedule/pricing lock — the coach can
+      // change the rule after parents have enrolled. It only affects parents
+      // who book afterwards. Block programmes only.
+      if (form.payment_type === 'block_upfront') {
+        patchBody.late_join_policy = form.late_join_policy
       }
 
       if (!isLocked) {
@@ -903,6 +916,18 @@ export function EditProgramme({ programmeId }: { programmeId: string }) {
 
             </div>
           </div>
+
+          {/* ── LATE JOINING (LATE-JOIN-1) — never locked ── */}
+          {form.payment_type === 'block_upfront' && (
+            <div className="mb-8">
+              <SectionHeader title="Late joining" locked={false} />
+              <LateJoinPolicyPicker
+                className="mb-[22px]"
+                value={form.late_join_policy}
+                onChange={(policy) => update('late_join_policy', policy)}
+              />
+            </div>
+          )}
 
           {/* ── VENUE ── */}
           <div className="mb-8">

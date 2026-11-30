@@ -597,3 +597,250 @@ describe('POST /api/parent/programme-enrolments — child linking', () => {
     expect(inserted.child_profile_id).toBeNull()
   })
 })
+
+// ─── LATE-JOIN-1: the coach's late-join rule on the block path ───────────────
+//
+// The pricing step is shared 1:1 with the guest route (proven in depth in
+// src/__tests__/api/guest/programme-enrolments.test.ts). These tests prove the
+// authed route applies the same rule: one money test per rule, the closed
+// case, and the never-charge-an-unseen-figure guard.
+
+describe('POST /api/parent/programme-enrolments — late-join rules (LATE-JOIN-1)', () => {
+  afterEach(() => {
+    jest.restoreAllMocks()
+  })
+
+  // Six weekly Saturday sessions, 10:00–11:00 London (GMT), £135.00 block.
+  const SIX_WEEKS = ['2026-11-21', '2026-11-28', '2026-12-05', '2026-12-12', '2026-12-19', '2026-12-26'].map(
+    (d) => ({ session_date: d, start_time: '10:00:00', end_time: '11:00:00', status: 'scheduled', slots: null }),
+  )
+  const BEFORE_START = Date.UTC(2026, 10, 21, 9, 59)
+  const AT_FIRST_START = Date.UTC(2026, 10, 21, 10, 0)
+  // Sessions 1 and 2 have started → 4 of 6 remain, joining at session 3.
+  const AFTER_SESSION_2 = Date.UTC(2026, 10, 30, 12, 0)
+  const BLOCK_BODY = { ...VALID_BODY, paymentType: 'block_upfront', selectedSessionIds: [] }
+
+  function wireLateJoin(opts: { policy: string | undefined; nowMs: number; commissionRate?: number }) {
+    jest.spyOn(Date, 'now').mockReturnValue(opts.nowMs)
+    const wiring = wireHappyPath()
+    const programme = {
+      ...PROGRAMME_ROW,
+      payment_type: 'block_upfront',
+      price_per_session_pence: null,
+      block_price_pence: 13500,
+      block_session_count: 6,
+      ends_at: null,
+      ...(opts.policy === undefined ? {} : { late_join_policy: opts.policy }),
+    }
+    const tables: Record<string, unknown> = {
+      user_profiles: wiring.userProfilesChain,
+      coach_profiles: makeChain({ data: COACH_ROW }),
+      group_programmes: makeChain({ data: programme }),
+      group_programme_sessions: makeListChain({ data: SIX_WEEKS }),
+      platform_config: makeChain({ data: { default_commission_rate: opts.commissionRate ?? 0.1 } }),
+      group_programme_enrolments: wiring.enrolmentChain,
+      group_programme_enrolment_sessions: wiring.enrolmentSessionsChain,
+      payment_intents: wiring.piChain,
+    }
+    const adminFrom = jest.fn((table: string) => {
+      const chain = tables[table]
+      if (!chain) throw new Error(`unexpected table ${table}`)
+      return chain
+    })
+    ;(createAdminClient as MockFn).mockReturnValue({ from: adminFrom, rpc: jest.fn() })
+    return { ...wiring, tablesRead: () => adminFrom.mock.calls.map((c) => c[0] as string) }
+  }
+
+  /** Stripe, the enrolment row and the audit row must carry the same money. */
+  function expectMoneyAgrees(
+    w: ReturnType<typeof wireLateJoin>,
+    expected: { coach: number; commission: number; total: number },
+  ) {
+    expect(w.stripeMock.paymentIntents.create).toHaveBeenCalledTimes(1)
+    expect(w.stripeMock.paymentIntents.create).toHaveBeenCalledWith(
+      expect.objectContaining({ amount: expected.total }),
+      expect.anything(),
+    )
+    expect(w.enrolmentChain.insert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        coach_amount_pence: expected.coach,
+        commission_pence: expected.commission,
+        parent_total_pence: expected.total,
+        block_amount_pence: expected.coach,
+        payment_model: 'block',
+        booked_by_user_id: USER_PROFILE_ID,
+      }),
+    )
+    expect(w.piChain.insert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        amount_pence: expected.total,
+        application_fee_pence: expected.commission,
+        coach_transfer_amount_pence: expected.coach,
+      }),
+    )
+  }
+
+  it('MONEY full_price: a late joiner pays the WHOLE block price (£135.00 + 10% = £148.50)', async () => {
+    const w = wireLateJoin({ policy: 'full_price', nowMs: AFTER_SESSION_2 })
+    const res = await callPost(BLOCK_BODY)
+
+    expect(res.status).toBe(200)
+    expectMoneyAgrees(w, { coach: 13500, commission: 1350, total: 14850 })
+    expect(w.enrolmentChain.insert).toHaveBeenCalledWith(
+      expect.objectContaining({ sessions_paid_for: 6, joined_at_session_number: 3, late_join_policy: 'full_price' }),
+    )
+  })
+
+  it('MONEY default: a programme with NO rule stored prices exactly as full_price (unchanged behaviour)', async () => {
+    const w = wireLateJoin({ policy: undefined, nowMs: AFTER_SESSION_2 })
+    const res = await callPost(BLOCK_BODY)
+
+    expect(res.status).toBe(200)
+    expectMoneyAgrees(w, { coach: 13500, commission: 1350, total: 14850 })
+  })
+
+  it('MONEY pro_rata: a late joiner pays for the remaining sessions only (4 of 6 = £90.00 + 10% = £99.00)', async () => {
+    const w = wireLateJoin({ policy: 'pro_rata', nowMs: AFTER_SESSION_2 })
+    const res = await callPost({ ...BLOCK_BODY, expectedTotalPence: 9900 })
+
+    expect(res.status).toBe(200)
+    expectMoneyAgrees(w, { coach: 9000, commission: 900, total: 9900 })
+    expect(w.enrolmentChain.insert).toHaveBeenCalledWith(
+      expect.objectContaining({ sessions_paid_for: 4, joined_at_session_number: 3, late_join_policy: 'pro_rata' }),
+    )
+  })
+
+  it('MONEY pro_rata at the pilot 0% commission: parent pays exactly the coach amount (£90.00)', async () => {
+    const w = wireLateJoin({ policy: 'pro_rata', nowMs: AFTER_SESSION_2, commissionRate: 0 })
+    const res = await callPost({ ...BLOCK_BODY, expectedTotalPence: 9000 })
+
+    expect(res.status).toBe(200)
+    expectMoneyAgrees(w, { coach: 9000, commission: 0, total: 9000 })
+  })
+
+  it('MONEY not_allowed BEFORE the first session: sold at the whole block price', async () => {
+    const w = wireLateJoin({ policy: 'not_allowed', nowMs: BEFORE_START })
+    const res = await callPost(BLOCK_BODY)
+
+    expect(res.status).toBe(200)
+    expectMoneyAgrees(w, { coach: 13500, commission: 1350, total: 14850 })
+    expect(w.enrolmentChain.insert).toHaveBeenCalledWith(
+      expect.objectContaining({ joined_at_session_number: 1, late_join_policy: 'not_allowed' }),
+    )
+  })
+
+  it('not_allowed: 409 late_join_closed from the first session START — nothing written, no Stripe call', async () => {
+    const w = wireLateJoin({ policy: 'not_allowed', nowMs: AT_FIRST_START })
+    const res = await callPost(BLOCK_BODY)
+
+    expect(res.status).toBe(409)
+    expect(await res.json()).toEqual({ error: 'late_join_closed' })
+    expect(w.enrolmentChain.insert).not.toHaveBeenCalled()
+    expect(w.piChain.insert).not.toHaveBeenCalled()
+    expect(w.stripeMock.paymentIntents.create).not.toHaveBeenCalled()
+    // Refused in the pricing step — the commission rate is never read.
+    expect(w.tablesRead()).not.toContain('platform_config')
+  })
+
+  it('price_changed: a reduced (pro-rata) price is refused when the client did not confirm a total', async () => {
+    const w = wireLateJoin({ policy: 'pro_rata', nowMs: AFTER_SESSION_2 })
+    const res = await callPost(BLOCK_BODY)
+
+    expect(res.status).toBe(409)
+    expect(await res.json()).toEqual({ error: 'price_changed', totalPence: 9900 })
+    expect(w.enrolmentChain.insert).not.toHaveBeenCalled()
+    expect(w.piChain.insert).not.toHaveBeenCalled()
+    expect(w.stripeMock.paymentIntents.create).not.toHaveBeenCalled()
+  })
+
+  it('price_changed: the total the page showed no longer matches', async () => {
+    const w = wireLateJoin({ policy: 'pro_rata', nowMs: AFTER_SESSION_2 })
+    const res = await callPost({ ...BLOCK_BODY, expectedTotalPence: 14850 })
+
+    expect(res.status).toBe(409)
+    expect(await res.json()).toEqual({ error: 'price_changed', totalPence: 9900 })
+    expect(w.enrolmentChain.insert).not.toHaveBeenCalled()
+    expect(w.stripeMock.paymentIntents.create).not.toHaveBeenCalled()
+  })
+
+  it('400 invalid_body for a non-integer expectedTotalPence', async () => {
+    wireLateJoin({ policy: 'pro_rata', nowMs: AFTER_SESSION_2 })
+    const res = await callPost({ ...BLOCK_BODY, expectedTotalPence: 99.5 })
+    expect(res.status).toBe(400)
+  })
+
+  it('per_session: the rule is never applied — no late-join columns written', async () => {
+    const { enrolmentChain } = wireHappyPath()
+    const res = await callPost({ ...VALID_BODY, expectedTotalPence: 1 })
+
+    expect(res.status).toBe(200)
+    const insertArg = enrolmentChain.insert.mock.calls[0][0] as Record<string, unknown>
+    expect(insertArg.coach_amount_pence).toBe(5000)
+    expect(insertArg).not.toHaveProperty('joined_at_session_number')
+    expect(insertArg).not.toHaveProperty('late_join_policy')
+  })
+
+  // ── Idempotent retry must not replay a total the parent is no longer shown ──
+
+  function wireReplay(opts: { storedTotalPence: number; policy: string }) {
+    const w = wireLateJoin({ policy: opts.policy, nowMs: AFTER_SESSION_2 })
+    // The token already has a stored intent + enrolment owned by THIS parent.
+    w.piChain.maybeSingle.mockResolvedValue({
+      data: { stripe_payment_intent_id: 'pi_old', enrolment_id: 'enrolment-old' },
+      error: null,
+    })
+    w.enrolmentChain.maybeSingle.mockResolvedValue({
+      data: {
+        enrolment_reference: 'CRK-2099-OLD001',
+        booked_by_user_id: USER_PROFILE_ID,
+        parent_total_pence: opts.storedTotalPence,
+      },
+      error: null,
+    })
+    w.stripeMock.paymentIntents.retrieve.mockResolvedValue({
+      status: 'requires_payment_method',
+      client_secret: 'pi_old_secret',
+    })
+    return w
+  }
+
+  it('retry after the price dropped: the stored £148.50 intent is NOT replayed — a fresh £99.00 attempt under a fresh key', async () => {
+    const w = wireReplay({ storedTotalPence: 14850, policy: 'pro_rata' })
+    const res = await callPost({ ...BLOCK_BODY, idempotencyToken: 'tok-late', expectedTotalPence: 9900 })
+
+    expect(res.status).toBe(200)
+    const data = (await res.json()) as Record<string, unknown>
+    expect(data.clientSecret).toBe('pi_test_enrol_1_secret')
+    expect(w.stripeMock.paymentIntents.retrieve).not.toHaveBeenCalled()
+    expect(w.stripeMock.paymentIntents.create).toHaveBeenCalledWith(
+      expect.objectContaining({ amount: 9900 }),
+      { idempotencyKey: `parent-enrolment-${ENROLMENT_ID}` },
+    )
+    expect(w.piChain.insert).toHaveBeenCalledWith(
+      expect.objectContaining({ amount_pence: 9900, idempotency_key: `parent-enrolment-${ENROLMENT_ID}` }),
+    )
+  })
+
+  it('retry confirming the SAME total replays the stored intent — no new enrolment, no new Stripe intent', async () => {
+    const w = wireReplay({ storedTotalPence: 9900, policy: 'pro_rata' })
+    const res = await callPost({ ...BLOCK_BODY, idempotencyToken: 'tok-late', expectedTotalPence: 9900 })
+
+    expect(res.status).toBe(200)
+    expect(await res.json()).toEqual({
+      clientSecret: 'pi_old_secret',
+      enrolmentReference: 'CRK-2099-OLD001',
+      enrolmentId: 'enrolment-old',
+    })
+    expect(w.enrolmentChain.insert).not.toHaveBeenCalled()
+    expect(w.stripeMock.paymentIntents.create).not.toHaveBeenCalled()
+  })
+
+  it('retry from a client that sends no expectedTotalPence replays as before (unchanged)', async () => {
+    const w = wireReplay({ storedTotalPence: 14850, policy: 'full_price' })
+    const res = await callPost({ ...BLOCK_BODY, idempotencyToken: 'tok-late' })
+
+    expect(res.status).toBe(200)
+    expect(((await res.json()) as Record<string, unknown>).clientSecret).toBe('pi_old_secret')
+    expect(w.stripeMock.paymentIntents.create).not.toHaveBeenCalled()
+  })
+})

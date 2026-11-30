@@ -1,5 +1,8 @@
 'use client'
 import React, { useState, useEffect, useCallback } from 'react'
+import { LateJoinPolicyPicker } from '@/components/coach/shared/LateJoinPolicyPicker'
+import { DEFAULT_LATE_JOIN_POLICY, type LateJoinPolicy } from '@/lib/programmes/late-join'
+import { LATE_JOIN_OPTIONS } from '@/constants/programmes'
 import { useRouter } from 'next/navigation'
 import { ArrowLeft, Check, Loader2, Calendar, RefreshCw, CreditCard, Layers, Sun, Info, AlertTriangle } from 'lucide-react'
 import { VenueAutocomplete, type VenueSelection } from '@/components/coach/shared/LocationAutocomplete'
@@ -67,7 +70,8 @@ interface FormData {
   min_participants: number
   payment_type: 'per_session' | 'block_upfront'
   price_pence: number
-  late_joining_allowed: boolean
+  /** LATE-JOIN-1: the coach's late-join rule (block programmes only). */
+  late_join_policy: LateJoinPolicy
   cancellation_window_hours: number
   // CF-PROGRAMMES-IMAGE-PICKER: cover photo URL (Unsplash curated or upload).
   image_url: string | null
@@ -277,7 +281,8 @@ export function CreateProgramme() {
     min_participants: 0,
     payment_type: 'per_session',
     price_pence: 2800,
-    late_joining_allowed: false,
+    // LATE-JOIN-1: full price is the default — the behaviour before the rule existed.
+    late_join_policy: DEFAULT_LATE_JOIN_POLICY,
     cancellation_window_hours: 24,
     image_url: null,
   })
@@ -393,7 +398,8 @@ export function CreateProgramme() {
       max_spots: form.max_spots,
       min_participants: form.min_participants || null,
       payment_type: form.payment_type,
-      late_joining_allowed: form.late_joining_allowed,
+      // LATE-JOIN-1: block programmes only — never sent for per-session.
+      ...(form.payment_type === 'block_upfront' ? { late_join_policy: form.late_join_policy } : {}),
       cancellation_window_hours: form.cancellation_window_hours,
       venue_name: form.venue_name || null,
       venue_address: form.venue_address || null,
@@ -486,7 +492,11 @@ export function CreateProgramme() {
           patchBody.block_session_count = form.session_count
           patchBody.price_per_session_pence = form.price_pence
         }
-        // TODO Fix-59: add late_joining_allowed to PATCH route
+        // LATE-JOIN-1 (closes Fix-59): the rule is chosen on this step, AFTER
+        // the draft was created at step 1, so it must be saved here.
+        if (form.payment_type === 'block_upfront') {
+          patchBody.late_join_policy = form.late_join_policy
+        }
         const res = await fetch(`/api/coaches/programmes/${programmeId}`, {
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json' },
@@ -1101,29 +1111,15 @@ export function CreateProgramme() {
                 <PayoutEstimate pricePence={form.price_pence} className="mt-1.5" />
               </div>
 
-              <div className="mb-[22px]">
-                <div className="flex items-center justify-between px-4 py-3.5 bg-[#F8FAFC] border border-[#E2E8F0] rounded-[12px]">
-                  <div>
-                    <p className="text-[14px] font-medium text-[#0F172A]">Allow late joining</p>
-                    <p className="text-[13px] text-[#64748B] mt-0.5">Parents can book after the programme starts.</p>
-                  </div>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={form.late_joining_allowed}
-                    onClick={() => update('late_joining_allowed', !form.late_joining_allowed)}
-                    className={`w-10 h-6 rounded-full relative flex-shrink-0 transition-colors ${
-                      form.late_joining_allowed ? 'bg-[#0077CC]' : 'bg-[#CBD5E1]'
-                    }`}
-                  >
-                    <span
-                      className={`absolute top-[2px] w-5 h-5 bg-white rounded-full shadow-[0_1px_2px_rgba(0,0,0,0.15)] transition-[left] ${
-                        form.late_joining_allowed ? 'left-[18px]' : 'left-[2px]'
-                      }`}
-                    />
-                  </button>
-                </div>
-              </div>
+              {/* LATE-JOIN-1: block programmes only — per-session parents
+                  already pay forward for the sessions they pick. */}
+              {form.payment_type === 'block_upfront' && (
+                <LateJoinPolicyPicker
+                  className="mb-[22px]"
+                  value={form.late_join_policy}
+                  onChange={(policy) => update('late_join_policy', policy)}
+                />
+              )}
 
               <div className="mb-[22px]">
                 <label className="block text-[12px] font-medium text-[#475569] mb-2">Cancellation window</label>
@@ -1197,11 +1193,16 @@ export function CreateProgramme() {
                         ? `${priceDisplay} per session`
                         : `${priceDisplay} upfront`,
                   },
-                  {
-                    key: 'Late joining',
-                    value: form.late_joining_allowed ? 'Allowed' : 'Not allowed',
-                    muted: !form.late_joining_allowed,
-                  },
+                  // LATE-JOIN-1: block programmes only.
+                  ...(form.payment_type === 'block_upfront'
+                    ? [
+                        {
+                          key: 'Late joining',
+                          value: LATE_JOIN_OPTIONS[form.late_join_policy].short,
+                          muted: form.late_join_policy === 'not_allowed',
+                        },
+                      ]
+                    : []),
                 ].map(({ key, value, chip, muted }) => (
                   <div
                     key={key}
