@@ -7,6 +7,7 @@
 
 import { createClient } from '@/lib/supabase/server'
 import { programmeBookability, type BookabilitySession } from '@/lib/programmes/bookability'
+import { lateJoinQuote, parseLateJoinPolicy } from '@/lib/programmes/late-join'
 import type { ProgrammeCardData } from '../ProgrammesCarousel'
 
 const DAY_ABBR = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
@@ -45,6 +46,7 @@ interface ProgrammeRow {
   block_price_pence: number | null
   block_session_count: number | null
   payment_type: string
+  late_join_policy: string | null
   venue_name: string | null
   starts_at: string | null
   ends_at: string | null
@@ -121,13 +123,47 @@ export function programmeCardPrice(
   return { pricePence: r.price_per_session_pence, per: 'per session' }
 }
 
+/**
+ * LATE-JOIN-1: what the coach's late-join rule means for a block programme's
+ * card right now — the same quote the enrolment API charges from
+ * (src/lib/programmes/late-join.ts). Pure — exported for tests.
+ *
+ *   listed = false  the programme has started and the rule closes it to new
+ *                   parents, so the profile must not offer "Reserve a spot".
+ *   price           set only when a late joiner pays for the remaining
+ *                   sessions (pro-rata): the card then shows that figure, not
+ *                   the whole block price. null = the default card price.
+ *
+ * Per-session programmes are never affected.
+ */
+export function lateJoinCardState(
+  r: Pick<ProgrammeRow, 'payment_type' | 'block_price_pence' | 'late_join_policy'>,
+  sessions: readonly BookabilitySession[],
+  nowMs: number,
+): { listed: boolean; price: { pricePence: number; per: string } | null } {
+  if (r.payment_type !== 'block_upfront' || r.block_price_pence === null) {
+    return { listed: true, price: null }
+  }
+  const quote = lateJoinQuote(
+    { policy: parseLateJoinPolicy(r.late_join_policy), blockPricePence: r.block_price_pence, sessions },
+    nowMs,
+  )
+  if (!quote.open) return { listed: false, price: null }
+  if (!quote.proRated || quote.coachAmountPence === null) return { listed: true, price: null }
+  const n = quote.remainingSessions
+  return {
+    listed: true,
+    price: { pricePence: quote.coachAmountPence, per: `for ${n} remaining ${n === 1 ? 'session' : 'sessions'}` },
+  }
+}
+
 export async function fetchCoachProgrammes(coachProfileId: string): Promise<ProgrammeCardData[]> {
   const supabase = await createClient()
 
   const { data, error } = await supabase
     .from('group_programmes')
     .select(
-      'id, title, sport_id, age_groups, schedule_type, day_of_week, days_of_week, start_time, duration_minutes, max_spots, current_spots, price_per_session_pence, block_price_pence, block_session_count, payment_type, venue_name, starts_at, ends_at, status, image_url',
+      'id, title, sport_id, age_groups, schedule_type, day_of_week, days_of_week, start_time, duration_minutes, max_spots, current_spots, price_per_session_pence, block_price_pence, block_session_count, payment_type, late_join_policy, venue_name, starts_at, ends_at, status, image_url',
     )
     .eq('coach_profile_id', coachProfileId)
     .eq('model', 'programme')
@@ -155,9 +191,29 @@ export async function fetchCoachProgrammes(coachProfileId: string): Promise<Prog
   } else if (sessionRowsCapped) {
     console.error('[fetchCoachProgrammes] session read hit the row cap — listing unfiltered')
   }
-  const rows = sessionError || sessionRowsCapped
-    ? allRows
-    : filterBookableProgrammes(allRows, (sessionData ?? []) as ProgrammeSessionRow[], Date.now())
+  const scheduleUnknown = !!sessionError || sessionRowsCapped
+  const nowMs = Date.now()
+  const sessionRows = (sessionData ?? []) as ProgrammeSessionRow[]
+  const bookable = scheduleUnknown ? allRows : filterBookableProgrammes(allRows, sessionRows, nowMs)
+
+  // LATE-JOIN-1: apply each block programme's late-join rule — hide the ones
+  // closed to new parents, and price pro-rata ones for the remaining
+  // sessions. With an unknown schedule nothing is hidden or re-priced.
+  const lateJoinPriceById = new Map<string, { pricePence: number; per: string }>()
+  let rows = bookable
+  if (!scheduleUnknown) {
+    const sessionsByProgramme = new Map<string, ProgrammeSessionRow[]>()
+    for (const s of sessionRows) {
+      const list = sessionsByProgramme.get(s.group_programme_id) ?? []
+      list.push(s)
+      sessionsByProgramme.set(s.group_programme_id, list)
+    }
+    rows = bookable.filter((r) => {
+      const state = lateJoinCardState(r, sessionsByProgramme.get(r.id) ?? [], nowMs)
+      if (state.price) lateJoinPriceById.set(r.id, state.price)
+      return state.listed
+    })
+  }
   if (rows.length === 0) return []
 
   // Resolve sport names — group_programmes.sport_id has no FK to sports for a
@@ -179,7 +235,7 @@ export async function fetchCoachProgrammes(coachProfileId: string): Promise<Prog
     schedule: buildSchedule(r),
     starting: buildStarting(r.starts_at),
     venueName: r.venue_name,
-    ...programmeCardPrice(r),
+    ...(lateJoinPriceById.get(r.id) ?? programmeCardPrice(r)),
     filled: r.current_spots,
     total: r.max_spots,
     isFull: r.current_spots >= r.max_spots,

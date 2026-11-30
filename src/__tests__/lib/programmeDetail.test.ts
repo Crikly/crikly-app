@@ -823,3 +823,149 @@ describe('fetchProgrammeDetail — session closes at its end time', () => {
     expect(result!.sessions[1].selectable).toBe(true)
   })
 })
+
+// ─── LATE-JOIN-1: lateJoin quote and started schedule rows ─────────────────────
+
+describe('fetchProgrammeDetail — late join (LATE-JOIN-1)', () => {
+  beforeEach(() => {
+    _callIdx = 0
+    _responses = []
+    jest.clearAllMocks()
+  })
+  afterEach(() => {
+    jest.restoreAllMocks()
+  })
+
+  // Six weekly Monday 18:00-19:00 sessions (GMT). At NOW (Sat 14 Nov 2026) the
+  // first two (2 and 9 Nov) have started; 16, 23, 30 Nov and 7 Dec are to come.
+  const NOW = Date.UTC(2026, 10, 14, 12, 0)
+  const BLOCK_SESSIONS = ['2026-11-02', '2026-11-09', '2026-11-16', '2026-11-23', '2026-11-30', '2026-12-07'].map(
+    (d) => ({ session_date: d, start_time: '18:00:00', end_time: '19:00:00', slots: null, status: 'scheduled' }),
+  )
+  const BLOCK_PROGRAMME = {
+    ...BASE_PROGRAMME,
+    payment_type: 'block_upfront',
+    price_per_session_pence: 13500, // the block price lives here too — must not be used per session
+    block_price_pence: 13500,
+    block_session_count: 6,
+  }
+
+  async function detailAt(
+    programmeOverrides: Record<string, unknown>,
+    sessions: unknown[] = BLOCK_SESSIONS,
+    nowMs: number = NOW,
+  ) {
+    jest.spyOn(Date, 'now').mockReturnValue(nowMs)
+    setupFetch({ programme: { ...BLOCK_PROGRAMME, ...programmeOverrides }, sessions })
+    const result = await fetchProgrammeDetail('coach-123', 'prog-abc')
+    return result!
+  }
+
+  it('full_price: open, started, whole block price, joins at session 3 of 6', async () => {
+    const view = await detailAt({ late_join_policy: 'full_price' })
+    expect(view.lateJoin).toEqual({
+      policy: 'full_price',
+      open: true,
+      started: true,
+      proRated: false,
+      joinSessionNumber: 3,
+      totalSessions: 6,
+      remainingSessions: 4,
+      joinDateLabel: 'Mon 16 November',
+      coachAmountPence: 13500,
+    })
+  })
+
+  it('pro_rata: open, pro-rated, 13500 x 4/6 = 9000 coach pence in integer pence', async () => {
+    const view = await detailAt({ late_join_policy: 'pro_rata' })
+    expect(view.lateJoin).toEqual({
+      policy: 'pro_rata',
+      open: true,
+      started: true,
+      proRated: true,
+      joinSessionNumber: 3,
+      totalSessions: 6,
+      remainingSessions: 4,
+      joinDateLabel: 'Mon 16 November',
+      coachAmountPence: 9000,
+    })
+    expect(Number.isInteger(view.lateJoin!.coachAmountPence!)).toBe(true)
+    // The whole-block figure the page already carries is untouched.
+    expect(view.blockTotalPence).toBe(13500)
+  })
+
+  it('not_allowed: closed once started, no price and no join date', async () => {
+    const view = await detailAt({ late_join_policy: 'not_allowed' })
+    expect(view.lateJoin).toEqual({
+      policy: 'not_allowed',
+      open: false,
+      started: true,
+      proRated: false,
+      joinSessionNumber: 3,
+      totalSessions: 6,
+      remainingSessions: 4,
+      joinDateLabel: null,
+      coachAmountPence: null,
+    })
+  })
+
+  it.each(['not_allowed', 'full_price', 'pro_rata'])(
+    'a block that has not started is open at the full block price (%s)',
+    async (policy) => {
+      const view = await detailAt({ late_join_policy: policy }, BLOCK_SESSIONS, Date.UTC(2026, 10, 1, 12, 0))
+      expect(view.lateJoin).toMatchObject({
+        open: true,
+        started: false,
+        proRated: false,
+        joinSessionNumber: 1,
+        totalSessions: 6,
+        remainingSessions: 6,
+        joinDateLabel: null,
+        coachAmountPence: 13500,
+      })
+    },
+  )
+
+  it('a block programme with no late_join_policy behaves as full_price', async () => {
+    const view = await detailAt({ late_join_policy: undefined })
+    expect(view.lateJoin).toMatchObject({ policy: 'full_price', open: true, proRated: false, coachAmountPence: 13500 })
+  })
+
+  it('a null or unrecognised late_join_policy behaves as full_price', async () => {
+    expect((await detailAt({ late_join_policy: null })).lateJoin?.policy).toBe('full_price')
+    expect((await detailAt({ late_join_policy: 'half_price' })).lateJoin?.policy).toBe('full_price')
+  })
+
+  it('a session that has started counts as gone, one under way is not the join point', async () => {
+    // 18:30 on 16 Nov: session 3 (18:00) is under way, so the parent joins at 4.
+    const view = await detailAt({ late_join_policy: 'pro_rata' }, BLOCK_SESSIONS, Date.UTC(2026, 10, 16, 18, 30))
+    expect(view.lateJoin).toMatchObject({ joinSessionNumber: 4, remainingSessions: 3, coachAmountPence: 6750 })
+  })
+
+  it('marks schedule rows started once their start has passed', async () => {
+    const view = await detailAt({ late_join_policy: 'full_price' })
+    expect(view.schedule.map((r) => r.started)).toEqual([true, true, false, false, false, false])
+  })
+
+  it('marks no schedule row started before the first session', async () => {
+    const view = await detailAt({}, BLOCK_SESSIONS, Date.UTC(2026, 10, 1, 12, 0))
+    expect(view.schedule.every((r) => r.started === false)).toBe(true)
+  })
+
+  it('a per-session programme has lateJoin null', async () => {
+    jest.spyOn(Date, 'now').mockReturnValue(NOW)
+    setupFetch({ programme: { ...BASE_PROGRAMME, late_join_policy: 'not_allowed' }, sessions: BLOCK_SESSIONS })
+    const view = (await fetchProgrammeDetail('coach-123', 'prog-abc'))!
+    expect(view.lateJoin).toBeNull()
+  })
+
+  it('a camp programme has lateJoin null', async () => {
+    jest.spyOn(Date, 'now').mockReturnValue(NOW)
+    setupFetch({
+      programme: { ...BLOCK_PROGRAMME, camp_mode: true, late_join_policy: 'not_allowed' },
+      sessions: BLOCK_SESSIONS,
+    })
+    const view = (await fetchProgrammeDetail('coach-123', 'prog-abc'))!
+    expect(view.lateJoin).toBeNull()
+  })
+})

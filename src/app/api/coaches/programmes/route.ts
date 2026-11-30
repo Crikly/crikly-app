@@ -4,6 +4,7 @@ import { createAdminClient } from '@/lib/supabase/admin'
 import { requireCoachContext } from '@/lib/auth/require-coach'
 import { PROGRAMME_AGE_GROUPS } from '@/components/coach/programmeConstants'
 import { generateProgrammeSessionDates } from '@/lib/programme-sessions'
+import { isLateJoinPolicy, parseLateJoinPolicy } from '@/lib/programmes/late-join'
 import { getCoachCommitments, findFirstConflict } from '@/lib/availability/commitments'
 import { hhmmToMinutes } from '@/lib/availability/overlap'
 import type { Json } from '@/types/database'
@@ -90,6 +91,8 @@ interface ProgrammeResponse {
   price_per_session_pence: number
   block_price_pence: number | null
   block_session_count: number | null
+  /** LATE-JOIN-1: the coach's late-join rule (not_allowed | full_price | pro_rata). */
+  late_join_policy: string
   currency: string
   status: string
   created_at: string
@@ -151,7 +154,7 @@ export async function GET(
     const adminSupabase = createAdminClient()
     let query = adminSupabase
       .from('group_programmes')
-      .select('id, sport_id, title, description, schedule_type, day_of_week, days_of_week, start_time, duration_minutes, max_spots, current_spots, payment_type, price_per_session_pence, block_price_pence, block_session_count, currency, status, created_at, venue_name, venue_address, min_participants, cancellation_window_hours, image_url, age_groups, starts_at, camp_mode')
+      .select('id, sport_id, title, description, schedule_type, day_of_week, days_of_week, start_time, duration_minutes, max_spots, current_spots, payment_type, price_per_session_pence, block_price_pence, block_session_count, currency, status, created_at, venue_name, venue_address, min_participants, cancellation_window_hours, image_url, age_groups, starts_at, camp_mode, late_join_policy')
       .eq('coach_profile_id', coachProfile.id)
       .is('deleted_at', null)
       .order('created_at', { ascending: false })
@@ -195,6 +198,7 @@ export async function GET(
       price_per_session_pence: prog.price_per_session_pence,
       block_price_pence: prog.block_price_pence,
       block_session_count: prog.block_session_count,
+      late_join_policy: parseLateJoinPolicy(prog.late_join_policy),
       // BUG-23: the coach modal needs camp_mode to render real slot blocks.
       camp_mode: prog.camp_mode === true,
       currency: prog.currency,
@@ -317,6 +321,13 @@ export async function POST(
       }
     }
 
+    // LATE-JOIN-1: optional. Omitted → the DB default (full_price, today's
+    // behaviour). The rule is only read on the block enrolment path, so any
+    // valid value is accepted whatever the payment type.
+    if (body.late_join_policy !== undefined && !isLateJoinPolicy(body.late_join_policy)) {
+      validationErrors.push('late_join_policy must be one of: not_allowed, full_price, pro_rata')
+    }
+
     // AF-C-22: validate venue_name + venue_address (matches pattern in availability/route.ts)
     if (body.venue_name !== undefined && body.venue_name !== null) {
       if (typeof body.venue_name !== 'string') {
@@ -436,7 +447,9 @@ export async function POST(
       price_per_session_pence: number
       block_price_pence?: number | null
       block_session_count?: number | null
-      late_joining_allowed: boolean
+      // LATE-JOIN-1: replaces late_joining_allowed, which is no longer written
+      // (never enforced; DB default applies).
+      late_join_policy?: string
       min_participants?: number | null
       image_url?: string | null
       age_groups?: string[]
@@ -463,7 +476,6 @@ export async function POST(
       max_spots: body.max_spots,
       payment_type: body.payment_type,
       price_per_session_pence: body.price_per_session_pence || 0,
-      late_joining_allowed: body.late_joining_allowed === true,
       cancellation_window_hours: typeof body.cancellation_window_hours === 'number' ? body.cancellation_window_hours : 24,
       model: 'programme',
       skill_level: skillLevel,
@@ -482,6 +494,10 @@ export async function POST(
         { error: 'Camp-mode programmes must use per-session payment.' },
         { status: 400 },
       )
+    }
+
+    if (isLateJoinPolicy(body.late_join_policy)) {
+      insertData.late_join_policy = body.late_join_policy
     }
 
     if (body.min_participants !== undefined) {
@@ -636,7 +652,7 @@ export async function POST(
     const { data: newProgramme, error: insertError } = await adminSupabase
       .from('group_programmes')
       .insert(insertData)
-      .select('id, sport_id, title, description, schedule_type, day_of_week, days_of_week, start_time, duration_minutes, max_spots, current_spots, payment_type, price_per_session_pence, block_price_pence, block_session_count, currency, status, created_at, venue_name, venue_address, min_participants, cancellation_window_hours, image_url, age_groups, starts_at')
+      .select('id, sport_id, title, description, schedule_type, day_of_week, days_of_week, start_time, duration_minutes, max_spots, current_spots, payment_type, price_per_session_pence, block_price_pence, block_session_count, currency, status, created_at, venue_name, venue_address, min_participants, cancellation_window_hours, image_url, age_groups, starts_at, late_join_policy')
       .single()
 
     if (insertError) {
@@ -726,6 +742,7 @@ export async function POST(
       price_per_session_pence: newProgramme.price_per_session_pence,
       block_price_pence: newProgramme.block_price_pence,
       block_session_count: newProgramme.block_session_count,
+      late_join_policy: parseLateJoinPolicy(newProgramme.late_join_policy),
       currency: newProgramme.currency,
       status: newProgramme.status,
       created_at: newProgramme.created_at,

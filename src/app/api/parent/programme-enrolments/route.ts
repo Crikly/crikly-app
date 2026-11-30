@@ -40,7 +40,12 @@ import { createClient } from '@/lib/supabase/server'
 import { getStripe } from '@/lib/stripe/client'
 import { parseSelectionList, type SlotSelection } from '@/lib/booking/slot-selection'
 import { expandSessionBlocks } from '@/lib/availability/campSlots'
-import { isSessionBlockOver, programmeBookability } from '@/lib/programmes/bookability'
+import {
+  isSessionBlockOver,
+  programmeBookability,
+  type BookabilitySession,
+} from '@/lib/programmes/bookability'
+import { lateJoinQuote, parseLateJoinPolicy, type LateJoinQuote } from '@/lib/programmes/late-join'
 import { generateBookingReference, computeBookingTotals } from '@/lib/booking/guest-checkout'
 import { requireParentContext } from '@/lib/auth/require-parent'
 
@@ -64,6 +69,12 @@ interface ParentEnrolmentInput {
    * or null for a one-off typed participant. Ownership verified server-side. */
   childProfileId: string | null
   idempotencyToken: string | null
+  /**
+   * LATE-JOIN-1: the parent total (integer pence) the checkout page showed.
+   * Never used as a price — only compared with the server's own figure so a
+   * parent is never charged an amount they were not shown. Block path only.
+   */
+  expectedTotalPence: number | null
 }
 
 function badRequest(error: string): NextResponse {
@@ -117,6 +128,19 @@ function parseBody(raw: unknown): ParentEnrolmentInput | null {
     childProfileId = b.childProfileId
   }
 
+  // LATE-JOIN-1: optional; when present it must be a whole number of pence.
+  let expectedTotalPence: number | null = null
+  if (b.expectedTotalPence !== undefined && b.expectedTotalPence !== null) {
+    if (
+      typeof b.expectedTotalPence !== 'number' ||
+      !Number.isInteger(b.expectedTotalPence) ||
+      b.expectedTotalPence < 0
+    ) {
+      return null
+    }
+    expectedTotalPence = b.expectedTotalPence
+  }
+
   const token =
     typeof b.idempotencyToken === 'string' &&
     b.idempotencyToken.length > 0 &&
@@ -133,6 +157,7 @@ function parseBody(raw: unknown): ParentEnrolmentInput | null {
     participantAge,
     childProfileId,
     idempotencyToken: token,
+    expectedTotalPence,
   }
 }
 
@@ -194,11 +219,21 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     if (existingPi?.enrolment_id) {
       const { data: existingEnrolment } = await supabase
         .from('group_programme_enrolments')
-        .select('enrolment_reference, booked_by_user_id')
+        .select('enrolment_reference, booked_by_user_id, parent_total_pence')
         .eq('id', existingPi.enrolment_id)
         .maybeSingle()
 
       if (existingEnrolment && existingEnrolment.booked_by_user_id !== context.userProfile.id) {
+        tokenKeyBurned = true
+      } else if (
+        existingEnrolment &&
+        input.expectedTotalPence !== null &&
+        existingEnrolment.parent_total_pence !== input.expectedTotalPence
+      ) {
+        // LATE-JOIN-1: never replay an intent for a total the parent is no
+        // longer being shown. A pro-rata price falls each time a session starts,
+        // so a retry that confirms a different total must get a fresh attempt
+        // (priced now, under a fresh Stripe key) — not the stored secret.
         tokenKeyBurned = true
       } else if (existingEnrolment) {
         try {
@@ -240,7 +275,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
   const { data: programme, error: programmeError } = await supabase
     .from('group_programmes')
     .select(
-      'id, coach_profile_id, payment_type, price_per_session_pence, block_price_pence, block_session_count, max_spots, current_spots, currency, status, deleted_at, camp_mode, ends_at',
+      'id, coach_profile_id, payment_type, price_per_session_pence, block_price_pence, block_session_count, max_spots, current_spots, currency, status, deleted_at, camp_mode, ends_at, late_join_policy',
     )
     .eq('id', input.programmeId)
     .is('deleted_at', null)
@@ -264,6 +299,9 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
   // started but not ended stays open (approved option D). The per-session
   // path is guarded per selected session below. Camp + block is never a valid
   // sale (rejected as camp_block_unsupported in pricing), so it skips the read.
+  // LATE-JOIN-1: the schedule read below is kept for the late-join quote in
+  // the pricing step, so the block path still makes exactly one sessions read.
+  let blockSchedule: BookabilitySession[] = []
   if (input.paymentType === 'block_upfront' && !programme.camp_mode) {
     const { data: scheduleRows, error: scheduleError } = await supabase
       .from('group_programme_sessions')
@@ -281,6 +319,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     if (!bookability.open) {
       return NextResponse.json({ error: 'programme_ended' }, { status: 409 })
     }
+    blockSchedule = scheduleRows ?? []
   }
 
   // 5. Re-derive the canonical COACH price server-side (never trust the
@@ -288,6 +327,8 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
   //    pricing; commission is added ON TOP in step 6.
   let coachAmountPence: number
   let sessionsPaidFor: number | null = null
+  // LATE-JOIN-1: set on the block path only.
+  let lateJoin: LateJoinQuote | null = null
   let validSelections: { sessionId: string; slotIndex: number; price_pence: number }[] = []
 
   if (input.paymentType === 'per_session') {
@@ -353,8 +394,30 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     }
     const blockPrice = programme.block_price_pence
     if (blockPrice === null || blockPrice <= 0) return badRequest('block_price_unavailable')
-    coachAmountPence = blockPrice
-    sessionsPaidFor = programme.block_session_count ?? null
+
+    // LATE-JOIN-1 (BR-18): the coach's late-join rule decides whether a
+    // programme that has STARTED (first session start passed, Europe/London)
+    // can still be bought, and at what coach price. Runs after the ended
+    // guard and BEFORE the commission lookup, the enrolment insert and the
+    // Stripe intent — a refusal writes nothing and charges nothing. A
+    // programme that has not started, or whose coach has not chosen a rule
+    // (default full_price), prices exactly as before: the whole block price.
+    lateJoin = lateJoinQuote(
+      {
+        policy: parseLateJoinPolicy(programme.late_join_policy),
+        blockPricePence: blockPrice,
+        sessions: blockSchedule,
+      },
+      Date.now(),
+    )
+    if (!lateJoin.open || lateJoin.coachAmountPence === null) {
+      return NextResponse.json({ error: 'late_join_closed' }, { status: 409 })
+    }
+    coachAmountPence = lateJoin.coachAmountPence
+    // Pro-rata buys the remaining sessions only; otherwise the whole block.
+    sessionsPaidFor = lateJoin.proRated
+      ? lateJoin.remainingSessions
+      : (programme.block_session_count ?? null)
   }
 
   // 6. Commission + total (BR-01/BR-02) — rate from platform_config, never hardcoded.
@@ -376,6 +439,24 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
   }
   const { commissionPence, parentTotalPence } = computeBookingTotals(coachAmountPence, commissionRate)
   const currency = programme.currency || 'GBP'
+
+  // LATE-JOIN-1: never charge a figure the parent was not shown. If the
+  // checkout sent the total it displayed and ours differs (a session started,
+  // or the coach changed the rule or price, since the page loaded), refuse
+  // before anything is written. A reduced (pro-rata) price is only ever
+  // charged to a client that confirmed it — an older client that sends no
+  // figure is refused rather than charged an amount it did not display.
+  if (lateJoin) {
+    const mismatch =
+      input.expectedTotalPence !== null && input.expectedTotalPence !== parentTotalPence
+    const unconfirmedProRata = lateJoin.proRated && input.expectedTotalPence === null
+    if (mismatch || unconfirmedProRata) {
+      return NextResponse.json(
+        { error: 'price_changed', totalPence: parentTotalPence },
+        { status: 409 },
+      )
+    }
+  }
 
   // 7. Capacity — same semantics as the guest route (camp = per-slot via
   //    reserve_camp_slot_sessions in step 9; non-camp = programme-level check).
@@ -400,6 +481,16 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       payment_model: input.paymentType === 'block_upfront' ? 'block' : 'per_session',
       block_amount_pence: input.paymentType === 'block_upfront' ? coachAmountPence : null,
       sessions_paid_for: sessionsPaidFor,
+      // LATE-JOIN-1: which session the participant joins at, and a snapshot
+      // of the coach's rule at purchase (audit — the amounts below are what
+      // was charged, so a later rule change never touches this enrolment).
+      // Block path only; per-session rows keep the column defaults.
+      ...(lateJoin
+        ? {
+            joined_at_session_number: lateJoin.joinSessionNumber,
+            late_join_policy: parseLateJoinPolicy(programme.late_join_policy),
+          }
+        : {}),
       participant_name: input.participantName,
       participant_age: input.participantAge,
       status: 'active',

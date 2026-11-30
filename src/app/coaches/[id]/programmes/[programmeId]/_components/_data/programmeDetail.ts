@@ -12,6 +12,12 @@
 import { cache } from 'react'
 import { createClient } from '@/lib/supabase/server'
 import { isSessionBlockOver, programmeBookability } from '@/lib/programmes/bookability'
+import {
+  lateJoinQuote,
+  parseLateJoinPolicy,
+  sessionStartMs,
+  type LateJoinPolicy,
+} from '@/lib/programmes/late-join'
 
 // ─── View types (serialisable — passed to client components) ───────────────────
 
@@ -65,6 +71,31 @@ export interface ScheduleRow {
   number: number
   dateLabel: string // "Sat 28 June"
   timeShort: string // "9–10am"
+  /** LATE-JOIN-1: true once this session's START has passed (Europe/London). */
+  started?: boolean
+}
+
+/**
+ * LATE-JOIN-1: what a parent who enrols in this BLOCK programme right now
+ * joins at and pays — the same lateJoinQuote() the enrolment API charges from
+ * (src/lib/programmes/late-join.ts). Display only; the API is authoritative.
+ */
+export interface LateJoinView {
+  policy: LateJoinPolicy
+  /** False when the coach's rule closes the (started) programme to new parents. */
+  open: boolean
+  /** True once the first session has started. */
+  started: boolean
+  /** True when the price below covers the remaining sessions only. */
+  proRated: boolean
+  /** 1-based number of the first session a new parent can attend. */
+  joinSessionNumber: number
+  totalSessions: number
+  remainingSessions: number
+  /** "Sat 5 December" — the session they join at; null when not started or closed. */
+  joinDateLabel: string | null
+  /** COACH amount in pence (commission is added on top for display). null when closed. */
+  coachAmountPence: number | null
 }
 
 export interface ProgrammeDetailView {
@@ -102,6 +133,12 @@ export interface ProgrammeDetailView {
    * 404s. Display only — the enrolment API enforces the same rule.
    */
   enrolmentOpen: boolean
+  /**
+   * LATE-JOIN-1: the late-join quote for a block programme; null for
+   * per-session and camp programmes (the rule does not apply to them) and for
+   * a block programme with no block price.
+   */
+  lateJoin: LateJoinView | null
 }
 
 // ─── Row shapes ────────────────────────────────────────────────────────────────
@@ -123,6 +160,7 @@ interface ProgrammeRow {
   price_per_session_pence: number | null
   block_price_pence: number | null
   block_session_count: number | null
+  late_join_policy: string | null
   starts_at: string | null
   ends_at: string | null
   camp_mode: boolean
@@ -271,7 +309,7 @@ export const fetchProgrammeDetail = cache(
     const { data: programmeData, error: programmeError } = await supabase
       .from('group_programmes')
       .select(
-        'id, coach_profile_id, sport_id, title, age_groups, schedule_type, day_of_week, days_of_week, start_time, duration_minutes, max_spots, current_spots, payment_type, price_per_session_pence, block_price_pence, block_session_count, starts_at, ends_at, camp_mode, currency, status, image_url',
+        'id, coach_profile_id, sport_id, title, age_groups, schedule_type, day_of_week, days_of_week, start_time, duration_minutes, max_spots, current_spots, payment_type, price_per_session_pence, block_price_pence, block_session_count, late_join_policy, starts_at, ends_at, camp_mode, currency, status, image_url',
       )
       .eq('id', programmeId)
       .eq('status', 'active')
@@ -377,10 +415,17 @@ export const fetchProgrammeDetail = cache(
     }
 
     // Numbered schedule for the block_upfront state.
+    // LATE-JOIN-1: a session is "started" once its START has passed in London.
+    const startedBySession = new Map<string, boolean>()
+    for (const row of sessionRows) {
+      const startMs = sessionStartMs(row)
+      startedBySession.set(row.id, startMs !== null && nowMs >= startMs)
+    }
     const schedule: ScheduleRow[] = sessions.map((s, i) => ({
       number: i + 1,
       dateLabel: s.dateLabel,
       timeShort: s.timeShort,
+      started: startedBySession.get(s.sessionId) === true,
     }))
 
     // ── Derived display facts ──
@@ -435,6 +480,33 @@ export const fetchProgrammeDetail = cache(
     const paymentType: 'per_session' | 'block_upfront' =
       programme.payment_type === 'block_upfront' ? 'block_upfront' : 'per_session'
 
+    // LATE-JOIN-1: the same quote the enrolment API prices from. Block
+    // programmes only (camps are per-session; the rule does not apply).
+    let lateJoin: LateJoinView | null = null
+    if (paymentType === 'block_upfront' && !programme.camp_mode && programme.block_price_pence !== null) {
+      const policy = parseLateJoinPolicy(programme.late_join_policy)
+      const quote = lateJoinQuote(
+        { policy, blockPricePence: programme.block_price_pence, sessions: sessionRows },
+        nowMs,
+      )
+      const liveRows = sessionRows.filter((r) => r.status !== 'cancelled')
+      const joinRow =
+        quote.open && quote.started && quote.remainingSessions > 0
+          ? liveRows[quote.joinSessionNumber - 1]
+          : undefined
+      lateJoin = {
+        policy,
+        open: quote.open,
+        started: quote.started,
+        proRated: quote.proRated,
+        joinSessionNumber: quote.joinSessionNumber,
+        totalSessions: quote.totalSessions,
+        remainingSessions: quote.remainingSessions,
+        joinDateLabel: joinRow ? fmtDateLabel(joinRow.session_date) : null,
+        coachAmountPence: quote.coachAmountPence,
+      }
+    }
+
     return {
       id: programme.id,
       coach,
@@ -462,6 +534,7 @@ export const fetchProgrammeDetail = cache(
       campDays,
       schedule,
       enrolmentOpen: programmeBookability({ sessions: sessionRows, endsAt: programme.ends_at }, nowMs).open,
+      lateJoin,
     }
   },
 )

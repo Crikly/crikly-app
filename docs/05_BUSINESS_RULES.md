@@ -1,8 +1,8 @@
 # Crikly — Business Rules
 
-**Version:** 1.3
-**Last Updated:** 14 November 2026
-**Changed:** BR-17 — pilot override added (Decision T-21, 14 Nov 2026; STAGE1-CANCEL-OFFLINE): programme cancellations and refunds happen outside the platform; BR-03's programme reversal note points to it. Previous: BR-03 — definition of a "Paid" payout added (Decision T-20, 21 Oct 2026; BUG-50): Paid = Crikly's Stripe transfer to the coach's connected account succeeded; the coach's onward Stripe → bank payout is on their own schedule and is not tracked. Previous: New BR-21 — Coach Payout: Stripe Fee Deduction (the Notion "BR-02" fee rule renumbered; BR-02 stays the commission rate) (T-17); BR-01 reduced to the commission-on-top calculation; BR-02 notes the 0% pilot commission (Decision T-18); BR-03 split by booking type — bookings paid 48h after auto-completion, programme enrolments paid immediately (T-16; implemented behind the PAYOUTS_ENROLMENTS_ENABLED flag — TECH-06); BR-04 implementation status added (TECH-07). Previous: Added BR-20 — Coach Scheduling Conflict Rules (BUG-16/17/18).
+**Version:** 1.4
+**Last Updated:** 30 November 2026
+**Changed:** BR-18 rewritten (LATE-JOIN-1): coach-chosen late-join rule for block programmes (not allowed / full price / pro-rata), pro-rata priced from the block price and the session rows. Previous: BR-17 — pilot override added (Decision T-21, 14 Nov 2026; STAGE1-CANCEL-OFFLINE): programme cancellations and refunds happen outside the platform; BR-03's programme reversal note points to it. Previous: BR-03 — definition of a "Paid" payout added (Decision T-20, 21 Oct 2026; BUG-50): Paid = Crikly's Stripe transfer to the coach's connected account succeeded; the coach's onward Stripe → bank payout is on their own schedule and is not tracked. Previous: New BR-21 — Coach Payout: Stripe Fee Deduction (the Notion "BR-02" fee rule renumbered; BR-02 stays the commission rate) (T-17); BR-01 reduced to the commission-on-top calculation; BR-02 notes the 0% pilot commission (Decision T-18); BR-03 split by booking type — bookings paid 48h after auto-completion, programme enrolments paid immediately (T-16; implemented behind the PAYOUTS_ENROLMENTS_ENABLED flag — TECH-06); BR-04 implementation status added (TECH-07). Previous: Added BR-20 — Coach Scheduling Conflict Rules (BUG-16/17/18).
 
 These rules MUST be enforced in code, not just documented.
 Every rule has an ID. Reference it in code comments and commits.
@@ -366,27 +366,57 @@ refund = block_amount_pence × (sessions_remaining / sessions_total)
 
 ---
 
-## BR-18 — Block Payment Late Joiner Pro-Rata
+## BR-18 — Late Joiners on Block Programmes
 
-When a participant joins a fixed programme mid-run (`late_joining_allowed = true` on `group_programmes`):
+Rewritten 30 Nov 2026 (LATE-JOIN-1). The coach chooses one rule per block
+programme (`group_programmes.late_join_policy`). It applies once the first
+session has **started** (Europe/London):
 
-**Block payment model:**
+| Rule | Once the programme has started |
+|---|---|
+| `not_allowed` | Closed to new parents. |
+| `full_price` (default) | New parents pay the whole block price. |
+| `pro_rata` | New parents pay for the remaining sessions only. |
+
+**Pro-rata amount (coach price, integer pence):**
 ```
-amount_due = price_per_session_pence × sessions_remaining
+amount_due = round(block_price_pence × sessions_remaining / sessions_total)
 ```
 
-**Per-session model:**
-```
-parent pays forward only — no catch-up for missed sessions
-```
+- `sessions_total` = non-cancelled session rows; `sessions_remaining` = those
+  whose start time has not passed. A session already under way is gone: it is
+  not charged for and is not the session the parent joins at.
+- One multiply-then-divide, rounded half-up to whole pence. Never above the
+  block price; equal to it before the first session.
+- Never use `price_per_session_pence` for this — on block programmes it holds
+  the block price — nor `block_session_count`, which can drift from the rows.
+- Under 100p, or with no session left to start, the programme is closed to
+  late joiners.
+- Commission (BR-01/BR-02) is added on top of `amount_due` and the Stripe fee
+  (BR-21) is deducted from it, exactly as for any other coach price.
 
-**Implementation rules:**
-- `joined_at_session_number` recorded on `group_programme_enrolments`
-- This enables accurate refund calculation if they later cancel
-- Late joiner only pays for sessions they can attend
-- No retroactive charges for sessions already completed
+**Rules:**
+- Default is `full_price`: every programme behaves as it did before the rule
+  existed until its coach chooses otherwise.
+- Before the first session starts all three rules sell the whole block price.
+- With no readable schedule the programme cannot be shown to have started: it
+  stays open at the whole block price.
+- The coach may change the rule at any time. It applies to enrolments created
+  afterwards only; an existing enrolment keeps the amounts stored on its row.
+- The checkout sends the total it displayed; if the server's figure differs the
+  enrolment is refused (`price_changed`) before anything is charged.
+- `joined_at_session_number`, `sessions_paid_for` and a snapshot of the rule
+  are recorded on `group_programme_enrolments`.
+- A programme that has ENDED is closed whatever the rule (BUG-PAST-PROGRAMME,
+  `src/lib/programmes/bookability.ts`).
 
-**Source:** REQ-C-051 in docs/14_COACH_REQUIREMENTS.md
+**Per-session model:** unaffected. The parent pays forward only — sessions that
+are over cannot be selected.
+
+**Implementation:** `src/lib/programmes/late-join.ts`, applied in
+`POST /api/guest/programme-enrolments` and `POST /api/parent/programme-enrolments`.
+
+**Source:** REQ-C-051 in docs/14_COACH_REQUIREMENTS.md; REQ-P-041 in docs/15_PARENT_REQUIREMENTS.md
 
 ---
 

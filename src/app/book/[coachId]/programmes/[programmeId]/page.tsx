@@ -12,6 +12,7 @@ import { loadChildSelectorOptions } from '@/lib/children/load-child-selector-opt
 import { fetchProgrammeDetail } from '@/app/coaches/[id]/programmes/[programmeId]/_components/_data/programmeDetail'
 import { displayCommissionPence } from '@/lib/booking/commission-display'
 import { getCommissionRate } from '@/lib/booking/commission-rate'
+import { enrolmentSessionsSummary } from '@/lib/programmes/late-join-summary'
 import { parseSelectionList, encodeSelection } from '@/lib/booking/slot-selection'
 
 // P-00c-ENROL — guest programme-enrolment checkout page. Mirrors the 1-to-1
@@ -124,9 +125,20 @@ export default async function ProgrammeEnrolmentCheckoutPage({
     if (programme.campMode) notFound()
     if (programme.paymentType !== 'block_upfront' || programme.blockTotalPence === null) notFound()
     paymentType = 'block_upfront'
-    coachSubtotalPence = programme.blockTotalPence
+    // LATE-JOIN-1: once the programme has started, the coach's rule decides
+    // whether it can still be bought and at what price — the same quote the
+    // enrolment API charges from. Closed to late joiners = no checkout, like
+    // an ended programme.
+    const lateJoin = programme.lateJoin
+    if (lateJoin && (!lateJoin.open || lateJoin.coachAmountPence === null)) notFound()
+    coachSubtotalPence = lateJoin?.coachAmountPence ?? programme.blockTotalPence
     scheduleSummary = programme.spanLabel ?? programme.scheduleLabel
-    sessionsSummary = `Whole programme · ${programme.sessionCount} session${programme.sessionCount !== 1 ? 's' : ''}`
+    sessionsSummary = enrolmentSessionsSummary({
+      paymentModel: 'block',
+      sessionsPaidFor: lateJoin?.proRated ? lateJoin.remainingSessions : programme.sessionCount,
+      joinedAtSessionNumber: lateJoin?.joinSessionNumber ?? 1,
+      lateJoinPolicy: lateJoin?.policy ?? null,
+    })
   } else if (sessionsParam) {
     // Per-session enrol — BUG-23: entries are (sessionId, slotIndex) pairs
     // ("uuid" = slot 0, "uuid.N" = camp block N). Each pair prices at the
